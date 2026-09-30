@@ -9,14 +9,17 @@ const acid = sandy.material({
     name: "Acid",
     color: [120, 230, 60],
     jitter: 20,
-    // Lighter than water, so it floats on a pond; heavier than air, so it
-    // falls. Sand, being heavier still, sinks straight through it.
-    density: 120,
+    // Heavier than water, the way a strong mineral acid is, so it sinks to
+    // the bottom of a pond. Lighter than lava, so it sits on a lava pool, and
+    // sand, being heavier still, sinks straight through it.
+    density: 145,
     mobile: true,
     passable: true,
     liquid: true,
-    // Runny, though not quite as runny as water.
-    spread: 240,
+    // A little thicker than water, about twice as viscous, which on the scale
+    // the built-in liquids use (runniness halves for every tenfold rise in
+    // viscosity) puts it a notch under water's 255.
+    spread: 207,
     windborne: false,
     glow: true,
 });
@@ -28,3 +31,9 @@ for (const rock of ["Stone", "Soil"]) {
     sandy.rule({ actor: rock, trigger: acid, product: "Empty", look: "around", chance: 6 });
     sandy.rule({ actor: acid, trigger: rock, product: "Empty", look: "around", chance: 12 });
 }
+
+// Lava next to acid crusts over, as it does next to water, since acid is
+// mostly water. The acid boils off; that half is in steam.js. Loaded with
+// the rest of the built-in plugins, blacksand.js retunes this so that the
+// quench leaves loose black sand rather than stone.
+sandy.rule({ actor: "Lava", trigger: acid, product: "Stone", look: "ortho", chance: 1 });

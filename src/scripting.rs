@@ -570,6 +570,7 @@ impl Host<'_> {
                 .fresh_file(self.controls.screenshot_format.extension())
                 .map_err(|err| fail(ctx, format!("could not make the captures folder: {err}")))?,
         };
+        self.sync();
         let frame = self.renderer.frame_now().map_err(|err| fail(ctx, err))?;
         capture::save_still(&path, &frame)
             .map_err(|err| fail(ctx, format!("could not save {}: {err}", path.display())))?;
@@ -617,13 +618,24 @@ impl Host<'_> {
             .plugins
             .load_file_in(ctx, Path::new(path))
             .map_err(|err| fail(ctx, err))?;
-        self.sim.set_tables(&self.plugins.registry());
+        self.sync();
         self.apply_commands();
         Ok(report.to_string())
     }
 
+    /// Put whatever the script has registered since the last tick or frame
+    /// on the GPU. A script can call `sandy.material` and `sandy.rule` at
+    /// any point, so this is asked before the world runs or is drawn rather
+    /// than only after a plugin file loads.
+    fn sync(&mut self) {
+        if self.plugins.take_stale() {
+            self.sim.set_tables(&self.plugins.registry());
+        }
+    }
+
     /// One tick, and headless a sixtieth of a second of the clock with it.
     fn tick(&mut self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+        self.sync();
         self.sim.step();
         if self.clock.is_some() {
             self.elapse(ctx, TICK_DT)?;
@@ -634,6 +646,7 @@ impl Host<'_> {
     /// One frame with no window: the world runs at the panel's speed, as
     /// [`crate::gpu::State::update`] runs it, and the clock moves on a frame.
     fn headless_frame(&mut self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+        self.sync();
         let rate = self.controls.rate();
         let clock = self.clock.as_mut().expect("a frame is stepped headless");
         clock.accumulator += rate * TICK_DT;
@@ -654,6 +667,7 @@ impl Host<'_> {
         };
         clock.now += Duration::from_secs_f64(seconds);
         if let Some(wanted) = self.capture.plan(clock.now) {
+            self.sync();
             let frame = self.renderer.frame_now().map_err(|err| fail(ctx, err))?;
             self.capture.taken(wanted);
             self.capture.deliver(frame);
@@ -1272,8 +1286,15 @@ mod tests {
             // The registered material falls, so the tables reached the GPU.
             sim.step(30);
             assert(sim.snapshot().highest("Ash") > 20);
-            // A control script can register things itself, too.
+            // A control script can register things itself, too, and what it
+            // registers reaches the GPU by the next tick without a plugin
+            // file in between: dust painted at the top falls like the
+            // powder it says it is rather than sitting there as an unknown.
             sandy.material({ name: "Dust", color: [1, 1, 1], density: 30, mobile: true });
+            sim.paint(40, 10, 0, "Dust");
+            assert(sim.count("Dust") === 1);
+            sim.step(30);
+            assert(sim.snapshot().highest("Dust") > 20, "dust should have fallen");
             "#
         .replace("PLUGIN", &format!("{plugin:?}")))
         .unwrap();

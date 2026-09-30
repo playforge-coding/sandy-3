@@ -6,11 +6,12 @@
 // wind field and stands in its own updraft, which sets the air above a
 // boiling pool moving and lifts loose sand it passes over.
 //
-// Water boils where it touches fire or lava. The lava half retunes the
-// built-in rule, which had the water turn to stone along with the lava: the
-// lava still crusts over, and the water now boils off instead. Steam that
-// gathers under a stone or soil ceiling condenses back into water and rains
-// down again.
+// Water boils where it touches fire or lava, and so does acid, which is
+// mostly water. The lava half retunes the built-in rule, which had the water
+// turn to stone along with the lava: the lava still crusts over, and the
+// water now boils off instead. Acid and water fizz into steam where they
+// meet. Steam that gathers under a stone or soil ceiling condenses back into
+// water and rains down again.
 
 const steam = sandy.material({
     name: "Steam",
@@ -34,6 +35,18 @@ const steam = sandy.material({
 // and had a rule of its own for the pair.
 sandy.rule({ actor: "Water", trigger: "Fire", product: steam, look: "around", chance: 1 });
 sandy.rule({ actor: "Water", trigger: "Lava", product: steam, look: "ortho", chance: 1 });
+
+// Acid is mostly water, so it boils on lava and fire just the same.
+for (const hot of ["Lava", "Fire"]) {
+    sandy.rule({ actor: "Acid", trigger: hot, product: steam, look: "around", chance: 1 });
+}
+
+// Acid and water that meet give off heat, enough that the two spit and fizz
+// away as steam, a little at a time, until one of them is spent. So acid
+// dropped in a pond sinks through it bubbling, and a pond poured on acid
+// boils off the top of it.
+sandy.rule({ actor: "Acid", trigger: "Water", product: steam, look: "ortho", chance: 20 });
+sandy.rule({ actor: "Water", trigger: "Acid", product: steam, look: "ortho", chance: 20 });
 
 // Thins away into the air over a few seconds.
 sandy.rule({ actor: steam, trigger: "Empty", product: "Empty", look: "around", chance: 300 });

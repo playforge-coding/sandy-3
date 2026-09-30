@@ -83,9 +83,12 @@ pub struct MaterialInfo {
     /// Whether this material flows sideways to find its own level. Powders pile
     /// up; liquids do not.
     pub liquid: bool,
-    /// How readily a liquid creeps sideways, 0–255 — its runniness. Water is
-    /// near the top of the range and levels off almost at once; lava is near the
-    /// bottom and pools into blobs. Ignored unless `liquid`.
+    /// How readily a liquid creeps sideways, and rolls off a heap of itself,
+    /// 0–255 — its runniness. Water is at the top of the range and levels off
+    /// as fast as it can move; lava is near the bottom, heaps into mounds and
+    /// oozes. The built-in liquids follow their real viscosity on a log scale:
+    /// every tenfold rise in viscosity halves it, counting down from water.
+    /// Ignored unless `liquid`.
     pub spread: u8,
     /// Whether a gust can shove this material about. Only loose, light things
     /// ride the wind; a packed hillside does not. Ignored unless `mobile`.
@@ -162,8 +165,9 @@ pub fn table() -> Vec<MaterialInfo> {
 }
 
 /// Every reaction in the world, gathered from the materials that declare them.
-/// Order does not matter: the kernel takes the first rule that both matches and
-/// wins its dice roll, and no two rules here apply to the same pair.
+/// The kernel takes the first rule that both matches and wins its dice roll,
+/// so where two rules for one pair look different ways, the one that looks
+/// at fewer neighbours goes first; none of the built-in ones overlap.
 pub fn rules() -> Vec<Rule> {
     let mut rules = Vec::new();
     rules.extend_from_slice(water::RULES);
@@ -241,17 +245,17 @@ impl Registry {
         Ok((self.materials.len() - 1) as MaterialId)
     }
 
-    /// Add a reaction. A rule for the same actor and trigger replaces the old
-    /// one, so the kernel never has two rules competing for one pair.
+    /// Add a reaction. Rules are tried in the order they were added, and a
+    /// rule for the same actor, trigger and look replaces the old one and
+    /// goes to the end of that order. So a pair can have one rule per way of
+    /// looking, a plugin can retune a built-in rule, and one that adds a
+    /// narrower rule for a pair can register the wider one again after it to
+    /// make sure its own is tried first.
     pub fn add_rule(&mut self, rule: Rule) {
-        match self
-            .rules
-            .iter_mut()
-            .find(|old| old.actor == rule.actor && old.trigger == rule.trigger)
-        {
-            Some(old) => *old = rule,
-            None => self.rules.push(rule),
-        }
+        self.rules.retain(|old| {
+            old.actor != rule.actor || old.trigger != rule.trigger || old.look != rule.look
+        });
+        self.rules.push(rule);
     }
 }
 
@@ -302,24 +306,31 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_for_the_same_pair_replaces_the_old_one() {
+    fn a_rule_for_the_same_pair_and_look_replaces_the_old_one_and_goes_last() {
         let mut registry = Registry::builtin();
         let before = registry.rules().len();
         registry.add_rule(Rule {
             actor: WATER,
             trigger: LAVA,
             product: SAND,
-            look: Look::Around,
+            look: Look::Ortho,
             chance: 3,
         });
         assert_eq!(registry.rules().len(), before);
-        let rule = registry
-            .rules()
-            .iter()
-            .find(|r| r.actor == WATER && r.trigger == LAVA)
-            .unwrap();
-        assert_eq!(rule.product, SAND);
-        assert_eq!(rule.look, Look::Around);
+        let last = registry.rules().last().unwrap();
+        assert_eq!((last.actor, last.trigger), (WATER, LAVA));
+        assert_eq!(last.product, SAND);
+        assert_eq!(last.chance, 3);
+
+        // The same pair looking another way is a rule of its own.
+        registry.add_rule(Rule {
+            actor: WATER,
+            trigger: LAVA,
+            product: SOIL,
+            look: Look::Below,
+            chance: 1,
+        });
+        assert_eq!(registry.rules().len(), before + 1);
 
         registry.add_rule(Rule {
             actor: SAND,
@@ -328,6 +339,6 @@ mod tests {
             look: Look::Below,
             chance: 1,
         });
-        assert_eq!(registry.rules().len(), before + 1);
+        assert_eq!(registry.rules().len(), before + 2);
     }
 }

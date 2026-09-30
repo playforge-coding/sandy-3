@@ -28,16 +28,17 @@ Painted from the on-screen picker, or with the number keys:
 |----------|--------------|-------|
 | **Sand** | powder, falls and piles | leans in a breeze; a gust lifts it off the ground and carries it |
 | **Stone** | solid, immovable | |
-| **Water** | liquid, runny | finds its level fast; quenches lava to stone, boils to steam on fire or lava |
-| **Lava** | liquid, viscous | pools in blobs, glows, crusts to stone where water meets it |
+| **Water** | liquid, runny | finds its level fast; boils to steam on fire or lava, quenching the lava to black sand; fizzes into steam with acid |
+| **Lava** | liquid, very thick | heaps into a mound and oozes rather than runs; glows; quenched to black sand by water or acid, which skins a pool over and sinks under a flow that reaches the sea |
 | **Soil** | solid, immovable | terrain; a hillside of it holds its shape |
-| **Acid** | liquid, runny | eats through stone and soil |
+| **Acid** | liquid, runny | a little thicker than water and heavier, so it sinks to the bottom of a pond; eats through stone and soil; fizzes into steam with water, boils off on lava or fire and quenches the lava as water does |
 | **Fire** | gas, rises | flickers out in about half a second; boils water; heats the air above it |
-| **Steam** | gas, rises | boiled off water by fire or lava; heats the air above it; thins away, or condenses on a ceiling and rains |
+| **Steam** | gas, rises | boiled off water or acid by fire or lava; heats the air above it; thins away, or condenses on a ceiling and rains |
 | **Wood** | solid, immovable | a tree trunk; catches from fire or lava, slowly |
 | **Leaves** | solid, immovable | a tree's canopy; catches in a moment |
+| **Black Sand** | powder, falls and piles | the glassy grit lava shatters into where water quenches it; as heavy as sand |
 
-The last five come from the built-in plugins (see [Plugins](#plugins)), and
+The last six come from the built-in plugins (see [Plugins](#plugins)), and
 that is the order the picker lists them in after the five above.
 
 Fire and steam are ordinary tiles that rise instead of fall, being lighter
@@ -241,10 +242,11 @@ signing identity to go anywhere, so it is not released here.
 A plugin is one JavaScript file. Drop it on the window and it loads on the
 spot. Leave it in a `plugins` folder in the directory the game is run from
 (on a phone, the app's own folder; see [On a phone](#on-a-phone)) and it
-loads at startup. Nine are built into the binary and always there,
+loads at startup. Ten are built into the binary and always there,
 from [`src/plugins/`](src/plugins/): `acid.js` adds a material that eats
 through rock, `fire.js` and `steam.js` add the two gases, `wood.js` adds wood
-and leaves and the rules that make them burn, `disk.js` is the plain brush,
+and leaves and the rules that make them burn, `blacksand.js` adds what lava
+becomes where water quenches it, `disk.js` is the plain brush,
 `spray.js` a brush that sprinkles grains, `fan.js` a tool that blows an
 updraft, `worlds.js` the four landscapes and `caverns.js` the fifth. They
 are ordinary scripts that go through the same loader as a dropped file, so
@@ -257,11 +259,11 @@ const acid = sandy.material({
     name: "Acid",             // shown in the picker
     color: [120, 230, 60],    // r, g, b
     jitter: 20,               // per-grain brightness variation, default 0
-    density: 120,             // see "Adding a material" below
+    density: 145,             // see "Adding a material" below
     mobile: true,             // default false
     passable: true,           // default true
     liquid: true,             // default false
-    spread: 200,              // a liquid's runniness, default 0
+    spread: 207,              // a liquid's runniness, default 0
     windborne: false,         // default false
     glow: true,               // default false
     draft: 0,                 // upward push on the air each tick, default 0
@@ -306,6 +308,14 @@ a name that is already taken replaces the old entry and keeps its place, so
 dropping a file on the window a second time reloads it, and a plugin can
 retune a built-in material or brush. Each load runs as a module of its own,
 so a `const` at the top of a file is no trouble on reload.
+
+A cell tries its material's rules in the order they were registered and
+takes the first that matches, so a pair can have a rule for each way of
+looking, the narrower one first. Registering a rule with the same actor,
+trigger and look as an old one replaces it and moves it to the back of that
+order, which is how `steam.js` and `blacksand.js` retune the built-in
+quench: the water side to boil off rather than set, the lava side to
+shatter into sand rather than stone.
 
 A brush and a tool are the same thing to the game: a function, `onDrag`,
 that runs once a frame while the mouse is held with it picked. The difference
@@ -512,6 +522,7 @@ src/
 │   ├── fire.js       a gas, and the rules that put it out
 │   ├── steam.js      a gas, and the rules that boil water into it
 │   ├── wood.js       wood and leaves, and the rules that burn them
+│   ├── blacksand.js  a powder, and the rule that quenches lava into it
 │   ├── disk.js       the plain brush
 │   ├── spray.js      a brush
 │   ├── fan.js        a tool
@@ -565,7 +576,8 @@ times.
 **`react`** is where the material rules fire. Every reaction is written from one
 cell's point of view: a water cell that can see lava next to it becomes stone.
 Lava says the mirror image of that, and between them the pair turns to rock
-wherever the two meet. Writing it that way means no cell ever writes to another
+wherever the two meet (the built-in plugins then retune both halves, to steam
+and to black sand). Writing it that way means no cell ever writes to another
 one, so the whole grid can be decided at once from a single snapshot. The rules
 are grouped by the material they apply to, and each material's row in the
 props table says where its rules start and how many there are, so a cell only
@@ -583,7 +595,14 @@ neighbourhood, the usual way to run a cellular automaton in parallel.
 
 Inside a block, four things can move a cell, tried in order: it falls, it
 tumbles off a pile, a liquid creeps sideways to find its level, and the wind
-shoves it. A strong enough wind also stops a cell falling in the first place,
+shoves it. A thick liquid only gets to tumble on some passes, with odds taken
+from its runniness, which is what lets lava stand in a mound and ooze down a
+slope where water sheets off it. A liquid cell keeps the way it is heading
+in a bit of its own word and runs that way until it meets something, a wall
+or more of itself, and turns round, so water levels off in a straight run
+rather than a random walk, which took four times as long for every doubling
+of the distance. A gas takes a fresh coin for its heading each pass instead,
+which is what keeps a flame licking about rather than leaning one way. A strong enough wind also stops a cell falling in the first place,
 which is what lets a gust pick sand up rather than only nudge it along; a gust
 blowing across a surface counts as lift too, so it kicks loose grains up off
 the ground and keeps what it has picked up in the air for as long as it blows
@@ -709,9 +728,14 @@ room to spare and at double speed too.
    extend `materials::rules()`.
 
 `density` is the whole of the sinking rule: a mobile material displaces any
-passable one lighter than it. `spread` is a liquid's runniness, `glow` flags it
-for the bloom pass, and `windborne` decides whether a breeze can carry it while
-it is falling and how little of a gust it takes to lift it once it has landed.
+passable one lighter than it. `spread` is a liquid's runniness: how readily it
+creeps sideways, and how readily it slumps off a heap of itself, so a low one
+builds a mound and a high one runs flat. The built-in liquids follow their
+real viscosity on a log scale, halving for every tenfold rise from water's
+255: acid, about twice as thick as water, is 207, and lava, about a hundred
+thousand times as thick, is 8. `glow` flags it for the bloom pass, and
+`windborne` decides whether a breeze can carry it while it is falling and how
+little of a gust it takes to lift it once it has landed.
 Anything else that moves at all still gets its surface ruffled by a stiff gust.
 `draft` is the upward push a cell gives the air it sits in every tick, in
 hundredths of a cell per tick; it is zero for everything but fire and steam.

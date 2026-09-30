@@ -379,8 +379,10 @@ pub fn react(src: &[u32], dst: &mut [u32], rules: &[u32], props: &[u32], world: 
             }
 
             if found == 1u32 {
+                // The grain is rolled afresh; the heading, bit sixteen, is
+                // the cell's own and carries over.
                 let variant = hash(index + frame * 747796405u32) & 255u32;
-                dst[index] = rules[row + 2u32] | (variant << 8u32);
+                dst[index] = rules[row + 2u32] | (variant << 8u32) | (cell & 65536u32);
                 return;
             }
         }
@@ -450,6 +452,59 @@ pub fn movement(
         0u32
     }
 
+    /// Whether a liquid cell wants to creep one place in the direction
+    /// `heading` this pass: `1` for right, `0` for left.
+    ///
+    /// A liquid only creeps once it has landed, and only as often as its
+    /// runniness says. Which way is the cell's own to keep: bit sixteen of
+    /// the cell word is the way it is heading, and it keeps going that way
+    /// until something stops it, when it turns round (see where this is
+    /// called). That is what makes water level off in a straight run rather
+    /// than a random walk, which took as long again for every doubling of the
+    /// distance and left a poured pool humped for many seconds. A gas has no
+    /// level to find, so it takes a fresh coin for its heading each pass
+    /// instead and drifts, which is what keeps a flame licking about rather
+    /// than leaning steadily one way. `thin` is the air's density, which is
+    /// what tells the two apart.
+    fn wants(
+        cell: u32,
+        density: u32,
+        flags: u32,
+        spread: u32,
+        freedom: u32,
+        heading: u32,
+        thin: u32,
+        coin: u32,
+        roll: u32,
+    ) -> u32 {
+        if (flags & 4u32) == 0u32 || freedom != 0u32 || roll >= spread {
+            return 0u32;
+        }
+        let mut way = (cell >> 16u32) & 1u32;
+        if density < thin {
+            way = coin;
+        }
+        if way == heading {
+            return 1u32;
+        }
+        0u32
+    }
+
+    /// Whether a cell resting on something is loose enough to roll off it
+    /// this pass. A grain always is, and so is a runny liquid, but a thick one
+    /// like lava mostly holds its shape and only slumps now and then, which is
+    /// what lets it heap up into a mound and ooze down a slope rather than
+    /// sheeting off it the way water does. The odds come from the same
+    /// runniness that sets how fast it creeps sideways, four times over, since
+    /// the weight of a heap pushes harder than a pool finding its level does;
+    /// any less and poured lava stands up in a spike rather than a dome.
+    fn slumps(flags: u32, spread: u32, roll: u32) -> u32 {
+        if (flags & 4u32) == 0u32 || roll <= spread * 4u32 {
+            return 1u32;
+        }
+        0u32
+    }
+
     /// How much wind a cell feels beyond what it takes to move it, in cells per
     /// tick. Zero or less means the wind is not enough.
     ///
@@ -475,9 +530,13 @@ pub fn movement(
     ///
     /// The odds climb with the wind, and reach certainty one cell per tick past
     /// what it takes to move the cell at all, so a gust that is strong enough
-    /// does not merely slow sand down but lifts it clean off the ground.
+    /// does not merely slow sand down but lifts it clean off the ground. Only
+    /// loose, windborne material is ever lifted: water and lava are too heavy
+    /// for any wind here, and a plume of steam off a boiling contact, which
+    /// blows as hard as the wind can, would otherwise carry the lava that
+    /// made it up into the sky.
     fn held(flags: u32, freedom: u32, lift: f32, roll: u32) -> u32 {
-        if (flags & 1u32) == 0u32 {
+        if (flags & 1u32) == 0u32 || (flags & 8u32) == 0u32 {
             return 0u32;
         }
         let excess = urge(flags, freedom, lift);
@@ -492,16 +551,16 @@ pub fn movement(
     ///
     /// Two quite different things end up here, because they need the same room
     /// to happen: a liquid levelling itself out, and a gust shoving something
-    /// downwind. `spread` is the liquid's runniness and is passed as zero for a
-    /// vertical pair, where only the wind clause can fire. `freedom` is whether
-    /// the cell could have fallen straight down instead, since a liquid only
-    /// creeps once it has landed and loose material only rides a breeze while it
-    /// is still in the air. `downwind` is the wind blowing from this cell
-    /// towards its neighbour, in cells per tick.
+    /// downwind. `creep` is whether the liquid wants to go this way this pass,
+    /// which [`wants`] decides, and is passed as zero for a vertical pair,
+    /// where only the wind clause can fire. `freedom` is whether the cell
+    /// could have fallen straight down instead, since loose material only
+    /// rides a breeze while it is still in the air. `downwind` is the wind
+    /// blowing from this cell towards its neighbour, in cells per tick.
     fn slides(
         from_density: u32,
         from_flags: u32,
-        spread: u32,
+        creep: u32,
         freedom: u32,
         into_density: u32,
         into_flags: u32,
@@ -524,7 +583,7 @@ pub fn movement(
         }
 
         // A liquid with nowhere left to fall creeps sideways to find its level.
-        if (from_flags & 4u32) != 0u32 && freedom == 0u32 && roll < spread {
+        if creep == 1u32 {
             return 1u32;
         }
 
@@ -669,30 +728,13 @@ pub fn movement(
     let roll_bd = (dice >> 24u32) & 255u32;
     let flip = (dice >> 7u32) & 1u32;
 
-    // Which way each row's liquid may creep this pass. Without this a liquid
-    // cell that wins its roll every pass is always the left member of its
-    // pair, since the cut shifts by one cell as the cell moves by one, and a
-    // row of liquid is then conveyed rigidly one way rather than stretched
-    // out to find its level; the runnier it was set, the worse it levelled.
-    // A coin each pass makes the creep an even walk instead, so a higher
-    // spread really is runnier. The wind is not subject to it.
+    // A second handful: the odds of a thick liquid slumping this pass, and a
+    // coin per row for which way a gas drifts.
     let coins = hash(dice);
-    let creep_top = coins & 1u32;
-    let creep_low = (coins >> 1u32) & 1u32;
-    let mut spread_a = 0u32;
-    let mut spread_b = 0u32;
-    if creep_top == 0u32 {
-        spread_a = props[pa + 3u32];
-    } else {
-        spread_b = props[pb + 3u32];
-    }
-    let mut spread_c = 0u32;
-    let mut spread_d = 0u32;
-    if creep_low == 0u32 {
-        spread_c = props[pc + 3u32];
-    } else {
-        spread_d = props[pd + 3u32];
-    }
+    let roll_slump = coins & 255u32;
+    let coin_top = (coins >> 8u32) & 1u32;
+    let coin_low = (coins >> 9u32) & 1u32;
+    let thin = props[0u32];
 
     // The wind at the block: the day's prevailing breeze plus whatever the
     // fluid is doing here. The fluid is stilled inside anything solid and
@@ -780,12 +822,13 @@ pub fn movement(
     // Tumbling: a grain that could not go straight down rolls off to one side
     // instead, which is what stops a pile from stacking into a tower and gives
     // it its slope. Which diagonal is tried first is down to the dice, or every
-    // pile would lean the same way.
+    // pile would lean the same way. A thick liquid only gets to on some passes.
     for turn in 0..2u32 {
         if ((turn + flip) & 1u32) == 0u32 {
             // a rolls down to the right.
             if held_left == 0u32
                 && fell_left == 0u32
+                && slumps(props[pa + 1u32], props[pa + 3u32], roll_slump) == 1u32
                 && trades(props[pa], props[pa + 1u32], props[pd], props[pd + 1u32]) == 1u32
             {
                 let cell = a;
@@ -802,6 +845,7 @@ pub fn movement(
             // b rolls down to the left.
             if held_right == 0u32
                 && fell_right == 0u32
+                && slumps(props[pb + 1u32], props[pb + 3u32], roll_slump) == 1u32
                 && trades(props[pb], props[pb + 1u32], props[pc], props[pc + 1u32]) == 1u32
             {
                 let cell = b;
@@ -819,15 +863,41 @@ pub fn movement(
 
     // Sideways: a liquid finding its level, and the wind.
     //
-    // Top row. Only one of the two directions can ever apply, since the test
-    // needs the cell that moves to be the heavier of the pair, but they are
-    // written as one choice so that a trade cannot be undone by the next line.
-    // The runniness is read here rather than from the table, since the coin
-    // above has already zeroed it for the direction not taken this pass.
+    // Top row. The left cell can only go right within the block and the right
+    // cell only left, so each is asked about that way alone; a cell heading
+    // the other way gets its turn next pass, when the shifted cut puts it on
+    // the other side of a pair. Only one of the two can ever move, since the
+    // test needs the cell that moves to be the heavier, but they are written
+    // as one choice so that a trade cannot be undone by the next line. A
+    // liquid that wanted to go and could not has run into something, a wall
+    // or its own kind, and turns round: that is the whole of how a run of
+    // water finds the edge of a pool and comes back.
+    let want_a = wants(
+        a,
+        props[pa],
+        props[pa + 1u32],
+        props[pa + 3u32],
+        free_a,
+        1u32,
+        thin,
+        coin_top,
+        roll_ab,
+    );
+    let want_b = wants(
+        b,
+        props[pb],
+        props[pb + 1u32],
+        props[pb + 3u32],
+        free_b,
+        0u32,
+        thin,
+        coin_top,
+        roll_ab,
+    );
     if slides(
         props[pa],
         props[pa + 1u32],
-        spread_a,
+        want_a,
         free_a,
         props[pb],
         props[pb + 1u32],
@@ -847,7 +917,7 @@ pub fn movement(
     } else if slides(
         props[pb],
         props[pb + 1u32],
-        spread_b,
+        want_b,
         free_b,
         props[pa],
         props[pa + 1u32],
@@ -864,13 +934,42 @@ pub fn movement(
         let fall = free_b;
         free_b = free_a;
         free_a = fall;
+    } else {
+        if want_a == 1u32 {
+            a ^= 65536u32;
+        }
+        if want_b == 1u32 {
+            b ^= 65536u32;
+        }
     }
 
     // Bottom row.
+    let want_c = wants(
+        c,
+        props[pc],
+        props[pc + 1u32],
+        props[pc + 3u32],
+        free_c,
+        1u32,
+        thin,
+        coin_low,
+        roll_cd,
+    );
+    let want_d = wants(
+        d,
+        props[pd],
+        props[pd + 1u32],
+        props[pd + 3u32],
+        free_d,
+        0u32,
+        thin,
+        coin_low,
+        roll_cd,
+    );
     if slides(
         props[pc],
         props[pc + 1u32],
-        spread_c,
+        want_c,
         free_c,
         props[pd],
         props[pd + 1u32],
@@ -890,7 +989,7 @@ pub fn movement(
     } else if slides(
         props[pd],
         props[pd + 1u32],
-        spread_d,
+        want_d,
         free_d,
         props[pc],
         props[pc + 1u32],
@@ -907,21 +1006,35 @@ pub fn movement(
         let fall = free_d;
         free_d = free_c;
         free_c = fall;
+    } else {
+        if want_c == 1u32 {
+            c ^= 65536u32;
+        }
+        if want_d == 1u32 {
+            d ^= 65536u32;
+        }
     }
 
-    // Up and down the columns, for a gust swept that way. Liquids do not spread
-    // vertically, so the runniness is passed as zero and only the wind can fire.
+    // Up and down the columns, for a gust swept that way. Liquids do not creep
+    // vertically, so that is passed as zero and only the wind can fire.
     // The same roll decided whether the column was held up, so a grain the
     // updraft is holding is the one it then lifts, and it rises steadily rather
     // than bobbing. A cell on the ground is kicked up by the sideways wind as
-    // well; one already flying only rises in a true updraft.
+    // well; one already flying only rises in a true updraft. As with being
+    // held, only windborne material is ever carried up.
     let mut rise_c = lift;
     if free_c == 0u32 {
         rise_c = hold;
     }
+    if (props[pc + 1u32] & 8u32) == 0u32 {
+        rise_c = 0.0;
+    }
     let mut rise_d = lift;
     if free_d == 0u32 {
         rise_d = hold;
+    }
+    if (props[pd + 1u32] & 8u32) == 0u32 {
+        rise_d = 0.0;
     }
     if slides(
         props[pa],
@@ -1063,8 +1176,10 @@ pub fn paint(cells: &mut [u32], world: &Vec4<u32>, brush: &Vec4<i32>) {
     let index = y as u32 * width + x as u32;
     // Frozen at the moment it is painted, so a grain keeps its shade as it moves
     // rather than shimmering.
-    let variant = hash(seed + index * 2654435761u32) & 255u32;
-    cells[index] = brush.w as u32 | (variant << 8u32);
+    // A grain in the second byte, and a heading for a liquid in the bit above
+    // it, so a painted pool sets off both ways rather than all one.
+    let grain = hash(seed + index * 2654435761u32) & 511u32;
+    cells[index] = brush.w as u32 | (grain << 8u32);
 }
 
 /// Blow a gust into a filled circle of the wind field: the wind tool.

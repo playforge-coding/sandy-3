@@ -509,11 +509,11 @@ impl Simulation {
     }
 
     /// The word a cell holds for `material` at `index`: the id in the low
-    /// byte and a grain above it, from `seed`, the way [`kernels::paint`]
-    /// makes one.
+    /// byte, a grain above it, and above that the way a liquid is heading,
+    /// all from `seed`, the way [`kernels::paint`] makes one.
     fn cell_word(seed: u32, index: u32, material: MaterialId) -> u32 {
-        let variant = kernels::hash(seed.wrapping_add(index.wrapping_mul(2_654_435_761))) & 255;
-        material as u32 | (variant << 8)
+        let grain = kernels::hash(seed.wrapping_add(index.wrapping_mul(2_654_435_761))) & 511;
+        material as u32 | (grain << 8)
     }
 
     /// Fill a rectangle, both corners included and in either order, with
@@ -901,6 +901,17 @@ mod tests {
         }
     }
 
+    /// A pool of `material` on the floor, `depth` deep and `half` cells
+    /// either side of the middle, walled in so it stays that deep. A liquid
+    /// left to itself spreads out across the whole floor in a few seconds,
+    /// so a test that needs to drop something into a pool wants one of these.
+    fn basin(sim: &mut Simulation, half: i32, depth: i32, material: MaterialId) {
+        let rim = FLOOR - 6;
+        sim.fill(CX - half - 4, rim - depth - 20, CX - half, FLOOR, STONE);
+        sim.fill(CX + half, rim - depth - 20, CX + half + 4, FLOOR, STONE);
+        sim.fill(CX - half + 1, rim - depth, CX + half - 1, rim, material);
+    }
+
     fn run(sim: &mut Simulation, ticks: usize) {
         for _ in 0..ticks {
             sim.step();
@@ -994,10 +1005,10 @@ mod tests {
         let (device, queue) = headless();
         let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
-        sim.paint_disk(CX, FLOOR - 26, 14, WATER);
-        run(&mut sim, 100);
+        basin(&mut sim, 40, 10, WATER);
+        run(&mut sim, 20);
         let water_before = snapshot(&sim).count(WATER);
-        sim.paint_disk(CX, FLOOR - 24, 6, fire);
+        sim.paint_disk(CX, FLOOR - 11, 5, fire);
         run(&mut sim, 5);
 
         let world = snapshot(&sim);
@@ -1128,9 +1139,69 @@ mod tests {
         let world = snapshot(&sim);
         let wet = |x: u32| (0..GRID_H).any(|y| world.at(x, y) == WATER);
         let spread = (0..GRID_W).filter(|&x| wet(x)).count();
+        // A random walk got it to about two hundred columns in this time;
+        // running straight until it meets something gets it well past that.
         assert!(
-            spread > 120,
+            spread > 350,
             "water should have levelled off across the floor, but it only covers {spread} columns"
+        );
+    }
+
+    #[test]
+    fn sand_piles_up_on_lava_rather_than_sinking_through_it() {
+        // Quartz and basalt melt are about as dense as each other, so neither
+        // displaces the other: sand poured on a lava pool heaps up on the
+        // surface the way it would on the ground.
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        basin(&mut sim, 60, 40, LAVA);
+        run(&mut sim, 50);
+        let surface = snapshot(&sim).highest(LAVA).unwrap();
+        sim.paint_disk(CX, FLOOR - 166, 8, SAND);
+        run(&mut sim, 300);
+
+        let world = snapshot(&sim);
+        let deepest = world.lowest(SAND).expect("the sand is still somewhere");
+        assert!(
+            deepest <= surface + 1,
+            "the sand should sit on the lava, but some got down to row {deepest} in a pool whose \
+             surface was row {surface}"
+        );
+        assert!(
+            world.highest(SAND).unwrap() < surface,
+            "the sand should have heaped up above the surface"
+        );
+    }
+
+    #[test]
+    fn lava_poured_into_water_shatters_into_black_sand_that_sinks() {
+        // With the plugins in, water quenches lava to black sand rather than
+        // the stone the built-in tables alone leave (tested above), and the
+        // sand, being heavier than water, goes to the bottom rather than
+        // hanging in the sea as stone would.
+        let registry = with_plugins();
+        let black = registry.find("Black Sand").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        sim.paint_disk(CX, FLOOR - 56, 60, WATER);
+        run(&mut sim, 200);
+        sim.paint_disk(CX, FLOOR - 176, 10, LAVA);
+        run(&mut sim, 300);
+
+        let world = snapshot(&sim);
+        let made = world.count(black);
+        assert!(
+            made > 50,
+            "lava into water should have made black sand, not {made} cells"
+        );
+        let surface = world.highest(WATER).unwrap();
+        let deepest = world.lowest(black).unwrap();
+        assert!(
+            deepest > surface + 10,
+            "the black sand should have sunk, but gets no lower than row {deepest} under a \
+             surface at row {surface}"
         );
     }
 
@@ -1191,6 +1262,109 @@ mod tests {
         assert!(
             world.count(WATER) < water_before,
             "the water that quenched it should have turned to stone too"
+        );
+    }
+
+    #[test]
+    fn lava_is_far_thicker_than_water() {
+        // The same blob of each, dropped on the same floor. Water runs out
+        // across it; lava is something like a hundred thousand times as
+        // viscous, so it should still be heaped up in a mound a fraction of
+        // the width. Both go in one world so they get the same weather.
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        sim.paint_disk(CX - 400, FLOOR - 296, 20, WATER);
+        sim.paint_disk(CX + 400, FLOOR - 296, 20, LAVA);
+        run(&mut sim, 500);
+
+        let world = snapshot(&sim);
+        let covers = |material: MaterialId| {
+            (0..GRID_W)
+                .filter(|&x| (0..GRID_H).any(|y| world.at(x, y) == material))
+                .count()
+        };
+        let tallest = |material: MaterialId| {
+            (0..GRID_W)
+                .map(|x| (0..GRID_H).filter(|&y| world.at(x, y) == material).count())
+                .max()
+                .unwrap_or(0)
+        };
+        let (water, lava) = (covers(WATER), covers(LAVA));
+        assert!(
+            water > lava * 2,
+            "water should have spread far wider than lava, but covers {water} columns to its {lava}"
+        );
+        let (water, lava) = (tallest(WATER), tallest(LAVA));
+        assert!(
+            lava > water * 2,
+            "lava should still stand in a mound, but its tallest column is {lava} to water's {water}"
+        );
+    }
+
+    #[test]
+    fn acid_sinks_through_a_pond_and_fizzes_away() {
+        // Acid is heavier than water, so it goes to the bottom of a pond
+        // rather than floating on it, and the two boil each other off as
+        // steam where they meet.
+        let registry = with_plugins();
+        let acid = registry.find("Acid").unwrap();
+        let steam = registry.find("Steam").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        basin(&mut sim, 50, 30, WATER);
+        run(&mut sim, 20);
+        let water_before = snapshot(&sim).count(WATER);
+        sim.paint_disk(CX, FLOOR - 96, 8, acid);
+        let painted = snapshot(&sim).count(acid);
+        run(&mut sim, 60);
+
+        let world = snapshot(&sim);
+        let surface = world.highest(WATER).expect("the pond is still there");
+        let deepest = world.lowest(acid).expect("some acid is left");
+        assert!(
+            deepest > surface + 10,
+            "the acid should have sunk into the pond, but gets no lower than row {deepest} \
+             against a surface at row {surface}"
+        );
+        assert!(
+            world.count(steam) > 0,
+            "acid in water should fizz off steam"
+        );
+        assert!(
+            world.count(acid) < painted,
+            "the acid should be spent by it"
+        );
+        assert!(
+            world.count(WATER) < water_before,
+            "and so should some of the water"
+        );
+    }
+
+    #[test]
+    fn acid_boils_off_lava_and_crusts_it() {
+        // Acid is mostly water, so lava does to it what it does to water: it
+        // flashes to steam, and the lava it touched crusts over.
+        let registry = with_plugins();
+        let acid = registry.find("Acid").unwrap();
+        let steam = registry.find("Steam").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        sim.paint_disk(CX, FLOOR - 66, 20, LAVA);
+        run(&mut sim, 120);
+        let lava_before = snapshot(&sim).count(LAVA);
+        sim.paint_disk(CX, FLOOR - 126, 10, acid);
+        let painted = snapshot(&sim).count(acid);
+        run(&mut sim, 100);
+
+        let world = snapshot(&sim);
+        assert!(world.count(steam) > 0, "the acid should have boiled off");
+        assert!(world.count(acid) < painted, "and be spent by it");
+        assert!(
+            world.count(LAVA) < lava_before,
+            "some of the lava should have crusted over"
         );
     }
 

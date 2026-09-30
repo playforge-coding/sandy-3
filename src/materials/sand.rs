@@ -11,7 +11,8 @@ pub const INFO: MaterialInfo = MaterialInfo {
     name: "Sand",
     color: [194, 178, 128],
     jitter: 28,
-    // Heavier than water and lava, so a poured stream sinks through both.
+    // Heavier than water, so a poured stream sinks through it, and the same
+    // as lava, so it piles up on a pool of that instead.
     density: 180,
     mobile: true,
     passable: true,

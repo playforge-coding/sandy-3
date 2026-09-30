@@ -135,6 +135,8 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("steam.js", include_str!("plugins/steam.js")),
     // Wood's rules name fire too.
     ("wood.js", include_str!("plugins/wood.js")),
+    // Black sand retunes a rule of acid's, so acid has to be in first.
+    ("blacksand.js", include_str!("plugins/blacksand.js")),
     // The worlds only name materials when they are generated, so they could
     // go anywhere, but the panel lists them in this order.
     ("worlds.js", include_str!("plugins/worlds.js")),
@@ -285,6 +287,11 @@ struct Shared {
     generation: u64,
     /// What the script currently being loaded has registered so far.
     report: Report,
+    /// Whether a material or a rule has been added since the host last
+    /// uploaded the tables to the GPU. A control script can register either
+    /// at any point, not only while a plugin file is loading, so the host
+    /// asks before every tick and every frame rather than after every load.
+    stale: bool,
     /// What `Math.random` draws from. JavaScript has no way to seed its own,
     /// and a world has to be the same for the same seed.
     rng: fastrand::Rng,
@@ -543,6 +550,7 @@ impl Plugins {
             canvas: None,
             generation: 0,
             report: Report::default(),
+            stale: false,
             rng: fastrand::Rng::with_seed(0),
             grid: Grid::DESKTOP,
         }));
@@ -810,6 +818,12 @@ impl Plugins {
         Ref::map(self.shared.borrow(), |shared| &shared.registry)
     }
 
+    /// Whether a material or a rule has been added since this was last
+    /// called, which is the host's cue to upload the tables again.
+    pub fn take_stale(&mut self) -> bool {
+        std::mem::take(&mut self.shared.borrow_mut().stale)
+    }
+
     /// Everything scripts have asked the world to do since this was last
     /// called, in order.
     pub fn take_commands(&mut self) -> Vec<Command> {
@@ -838,6 +852,7 @@ fn install_sandy<'js>(ctx: &Ctx<'js>, shared: &Rc<RefCell<Shared>>) -> rquickjs:
                     .add_material(info)
                     .map_err(|message| fail(&ctx, message))?;
                 shared.report.materials += 1;
+                shared.stale = true;
                 Ok(id)
             },
         )?,
@@ -869,6 +884,7 @@ fn install_sandy<'js>(ctx: &Ctx<'js>, shared: &Rc<RefCell<Shared>>) -> rquickjs:
                     chance,
                 });
                 shared.report.rules += 1;
+                shared.stale = true;
                 Ok(())
             },
         )?,

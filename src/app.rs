@@ -780,7 +780,13 @@ impl App {
             controls: &mut self.input.controls,
             clock: None,
         };
-        match script.advance(&mut host) {
+        let status = script.advance(&mut host);
+        // Whatever the script registered on its turn goes up before the
+        // frame is drawn, so a material it added paints in its own colour.
+        if self.plugins.take_stale() {
+            state.sim.set_tables(&self.plugins.registry());
+        }
+        match status {
             Status::Running => {}
             Status::Finished => {
                 log::info!("script finished");
@@ -948,6 +954,7 @@ impl App {
         if let Some(state) = &mut self.state {
             state.sim.set_tables(&self.plugins.registry());
         }
+        self.plugins.take_stale();
         self.apply_commands();
     }
 

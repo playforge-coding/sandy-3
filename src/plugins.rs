@@ -150,6 +150,10 @@ pub const BUILTIN: &[(&str, &str)] = &[
         "hydrogenchloride.js",
         include_str!("plugins/hydrogenchloride.js"),
     ),
+    // Salt's rules name nearly everything above it.
+    ("salt.js", include_str!("plugins/salt.js")),
+    // Sulfate retunes a rule of salt's, so salt has to be in first.
+    ("sulfate.js", include_str!("plugins/sulfate.js")),
     // The worlds only name materials when they are generated, so they could
     // go anywhere, but the panel lists them in this order.
     ("worlds.js", include_str!("plugins/worlds.js")),
@@ -1616,6 +1620,24 @@ mod tests {
             !registry.materials()[soaked as usize].pickable(),
             "soaked char is an in-between state, kept out of the picker"
         );
+        for name in ["Salt", "Salt Water"] {
+            assert!(registry.find(name).is_some(), "salt.js adds {name}");
+        }
+        for name in ["Sodium Sulfate", "Sulfate Water", "Glauber's Salt"] {
+            assert!(registry.find(name).is_some(), "sulfate.js adds {name}");
+        }
+        let tip = registry
+            .find("Glauber's Salt Tip")
+            .expect("and a needle's tip");
+        assert!(
+            !registry.materials()[tip as usize].pickable(),
+            "which only grows out of the crystal"
+        );
+        let flame = registry.find("Sodium Flame").expect("and the yellow flame");
+        assert!(
+            !registry.materials()[flame as usize].pickable(),
+            "which only comes from salt in a fire"
+        );
         let gas = registry
             .find("Hydrogen Chloride")
             .expect("hydrogenchloride.js adds the gas");
@@ -1814,7 +1836,9 @@ mod tests {
 
         let ocean = build(&mut plugins, "Ocean");
         let count = census(&ocean);
-        assert!(count(WATER) > 300_000, "the ocean is mostly water");
+        let brine = plugins.registry().find("Salt Water").unwrap();
+        assert!(count(brine) > 300_000, "the ocean is mostly salt water");
+        assert_eq!(count(WATER), 0, "and none of it fresh");
         assert!(count(SAND) > 10_000, "over a sandy bed");
         assert_eq!(count(SOIL) + count(STONE), 0);
 

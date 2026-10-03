@@ -1699,6 +1699,224 @@ mod tests {
         );
     }
 
+    /// The average row `material` sits at, or `None` if there is none of it.
+    fn mean_row(world: &World, material: MaterialId) -> Option<u32> {
+        let rows: Vec<u32> = (0..GRID_H)
+            .flat_map(|y| (0..GRID_W).map(move |x| (x, y)))
+            .filter(|&(x, y)| world.at(x, y) == material)
+            .map(|(_, y)| y)
+            .collect();
+        (!rows.is_empty()).then(|| rows.iter().sum::<u32>() / rows.len() as u32)
+    }
+
+    #[test]
+    fn salt_dissolves_into_salt_water_that_sinks_under_fresh() {
+        // Salt dropped in a pond dissolves, and the salt water it makes is
+        // heavier than the water round it, so it ends up underneath.
+        let registry = with_plugins();
+        let salt = registry.find("Salt").unwrap();
+        let brine = registry.find("Salt Water").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        basin(&mut sim, 50, 30, WATER);
+        run(&mut sim, 20);
+        sim.paint_disk(CX, FLOOR - 60, 6, salt);
+        let painted = snapshot(&sim).count(salt);
+        run(&mut sim, 300);
+
+        let world = snapshot(&sim);
+        assert!(
+            world.count(salt) < painted,
+            "some of the salt should dissolve"
+        );
+        assert!(world.count(brine) > 0, "into salt water");
+        let (brine_row, water_row) = (
+            mean_row(&world, brine).unwrap(),
+            mean_row(&world, WATER).unwrap(),
+        );
+        assert!(
+            brine_row > water_row + 5,
+            "the salt water should lie under the fresh, but sits around row {brine_row} to \
+             the water's {water_row}"
+        );
+    }
+
+    #[test]
+    fn salt_water_boiled_on_lava_leaves_salt_behind() {
+        let registry = with_plugins();
+        let salt = registry.find("Salt").unwrap();
+        let brine = registry.find("Salt Water").unwrap();
+        let steam = registry.find("Steam").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        sim.paint_disk(CX, FLOOR - 66, 20, LAVA);
+        run(&mut sim, 120);
+        sim.paint_disk(CX, FLOOR - 126, 10, brine);
+        run(&mut sim, 100);
+
+        let world = snapshot(&sim);
+        assert!(world.count(steam) > 0, "the salt water should boil");
+        assert!(world.count(salt) > 0, "and leave its salt behind");
+    }
+
+    #[test]
+    fn sulfuric_acid_on_salt_gives_off_hydrogen_chloride() {
+        let registry = with_plugins();
+        let salt = registry.find("Salt").unwrap();
+        let acid = registry.find("Sulfuric Acid").unwrap();
+        let gas = registry.find("Hydrogen Chloride").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        sim.paint_disk(CX, FLOOR - 20, 12, salt);
+        run(&mut sim, 60);
+        let heap = snapshot(&sim).count(salt);
+        sim.paint_disk(CX, FLOOR - 70, 8, acid);
+        run(&mut sim, 150);
+
+        let world = snapshot(&sim);
+        assert!(
+            world.count(gas) > 0,
+            "the acid should drive the gas out of the salt"
+        );
+        assert!(world.count(salt) < heap, "using the salt up");
+        let sulfate = registry.find("Sodium Sulfate").unwrap();
+        assert!(
+            world.count(sulfate) > 0,
+            "and leaving sodium sulfate where the acid was"
+        );
+    }
+
+    #[test]
+    fn salt_turns_a_flame_yellow() {
+        let registry = with_plugins();
+        let salt = registry.find("Salt").unwrap();
+        let flame = registry.find("Sodium Flame").unwrap();
+        let fire = registry.find("Fire").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        sim.paint_disk(CX, FLOOR - 20, 12, salt);
+        run(&mut sim, 60);
+        sim.paint_disk(CX, FLOOR - 30, 10, fire);
+        run(&mut sim, 8);
+
+        let world = snapshot(&sim);
+        assert!(
+            world.count(flame) > 0,
+            "fire next to the salt should have turned yellow"
+        );
+    }
+
+    #[test]
+    fn a_grain_of_sodium_sulfate_grows_a_needle_of_glaubers_salt() {
+        // A pool of sulfate water with one small seed dropped in. The crystal
+        // grows far faster upwards than sideways, so what stands on the
+        // bottom afterwards should be a tall, thin needle.
+        let registry = with_plugins();
+        let sulfate = registry.find("Sodium Sulfate").unwrap();
+        let solution = registry.find("Sulfate Water").unwrap();
+        let crystal = registry.find("Glauber's Salt").unwrap();
+        let tip = registry.find("Glauber's Salt Tip").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        basin(&mut sim, 50, 40, solution);
+        run(&mut sim, 20);
+        let surface = snapshot(&sim).highest(solution).unwrap();
+        sim.paint_disk(CX, FLOOR - 70, 1, sulfate);
+        run(&mut sim, 400);
+
+        let world = snapshot(&sim);
+        assert!(
+            world.count(crystal) > 0,
+            "the seed should have grown a crystal"
+        );
+        // The longest unbroken run of crystal in any column, and in any row
+        // below the surface, where a crust may be forming, near the seed.
+        let columns = (CX - 20) as u32..(CX + 20) as u32;
+        let rows = (surface + 3)..GRID_H;
+        let longest = |cells: Vec<Vec<(u32, u32)>>| {
+            cells
+                .iter()
+                .map(|line| {
+                    line.iter()
+                        .fold((0, 0), |(best, run), &(x, y)| {
+                            let solid = [crystal, tip].contains(&world.at(x, y));
+                            let run = if solid { run + 1 } else { 0 };
+                            (best.max(run), run)
+                        })
+                        .0
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let tallest = longest(
+            columns
+                .clone()
+                .map(|x| rows.clone().map(|y| (x, y)).collect())
+                .collect(),
+        );
+        let widest = longest(
+            rows.clone()
+                .map(|y| columns.clone().map(|x| (x, y)).collect())
+                .collect(),
+        );
+        assert!(
+            tallest >= 20,
+            "the crystal should have grown up into a needle, but its tallest column is {tallest}"
+        );
+        assert!(
+            widest * 2 < tallest,
+            "and stayed thin, but it is {widest} wide to {tallest} tall"
+        );
+    }
+
+    #[test]
+    fn water_dissolves_sodium_sulfate() {
+        let registry = with_plugins();
+        let sulfate = registry.find("Sodium Sulfate").unwrap();
+        let solution = registry.find("Sulfate Water").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        basin(&mut sim, 50, 30, WATER);
+        run(&mut sim, 20);
+        sim.paint_disk(CX, FLOOR - 60, 6, sulfate);
+        let painted = snapshot(&sim).count(sulfate);
+        run(&mut sim, 200);
+
+        let world = snapshot(&sim);
+        assert!(
+            world.count(sulfate) < painted,
+            "some of the powder should go"
+        );
+        assert!(world.count(solution) > 0, "into sulfate water");
+    }
+
+    #[test]
+    fn heat_turns_glaubers_salt_back_to_powder() {
+        // The crystals hold water, and heat drives it out and leaves them
+        // as loose sodium sulfate.
+        let registry = with_plugins();
+        let sulfate = registry.find("Sodium Sulfate").unwrap();
+        let crystal = registry.find("Glauber's Salt").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        sim.fill(CX - 10, FLOOR - 26, CX + 10, FLOOR - 6, crystal);
+        sim.paint_disk(CX + 25, FLOOR - 20, 8, LAVA);
+        run(&mut sim, 200);
+
+        let world = snapshot(&sim);
+        assert!(
+            world.count(sulfate) > 0,
+            "the lava should have turned some crystal to powder"
+        );
+    }
+
     #[test]
     fn a_material_from_a_script_reaches_the_kernels_through_set_tables() {
         // A plugin material is registered after the world exists, so it only

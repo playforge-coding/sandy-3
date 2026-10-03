@@ -66,7 +66,8 @@ function blur(values, radius) {
 
 // A generator for a rolling landscape. Heights in `p` are fractions of the
 // world's height, from the top, so `base: 0.5` puts the ground band halfway
-// down and `seaLevel: 1` leaves the world dry. `frequency` is how many hills
+// down and `seaLevel: 1` leaves the world dry. `sea` is what the water below
+// that line is, fresh water unless given. `frequency` is how many hills
 // fit into one world's height of ground, so that a taller world gets hills
 // that are wider as well as higher and the landscape keeps its shape whatever
 // size the grid is. `octaves` and `gain` (4 and 0.5 unless given) set how
@@ -84,6 +85,7 @@ function landscape(p) {
         const base = w.height * p.base;
         const amplitude = w.height * p.amplitude;
         const sea = Math.floor(w.height * p.seaLevel);
+        const seawater = p.sea ?? "Water";
         // Leave a little sky at the top and a floor at the bottom.
         const highest = 4;
         const lowest = w.height - SURFACE_DEPTH - 2;
@@ -101,13 +103,13 @@ function landscape(p) {
         const surface = heights.map((y) => Math.min(Math.max(Math.floor(y), highest), lowest));
 
         // The ground: a cap of the surface material over the rest, and
-        // water in any open air that lies below the waterline.
+        // the sea in any open air that lies below the waterline.
         for (let x = 0; x < w.width; x++) {
             const top = surface[x];
             w.fill(x, top, x, top + SURFACE_DEPTH - 1, p.surface);
             w.fill(x, top + SURFACE_DEPTH, x, w.height - 1, p.subsurface);
             if (sea < top) {
-                w.fill(x, sea, x, top - 1, "Water");
+                w.fill(x, sea, x, top - 1, seawater);
             }
         }
 
@@ -156,7 +158,7 @@ sandy.world({
     }),
 });
 
-// A deep sea over a gently rolling bed of sand.
+// A deep, salty sea over a gently rolling bed of sand.
 sandy.world({
     name: "Ocean",
     generate: landscape({
@@ -164,6 +166,7 @@ sandy.world({
         amplitude: 0.05,
         frequency: 6,
         seaLevel: 0.12,
+        sea: "Salt Water",
         surface: "Sand",
         subsurface: "Sand",
         trees: false,

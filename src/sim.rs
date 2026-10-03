@@ -1340,13 +1340,12 @@ mod tests {
     }
 
     #[test]
-    fn acid_sinks_through_a_pond_and_fizzes_away() {
-        // Acid is heavier than water, so it goes to the bottom of a pond
-        // rather than floating on it, and the two boil each other off as
-        // steam where they meet.
+    fn hydrochloric_acid_sinks_through_a_pond_and_dilutes() {
+        // Hydrochloric acid is heavier than water, so it goes to the bottom of
+        // a pond rather than floating on it, and thins out into the water as
+        // it goes rather than boiling it.
         let registry = with_plugins();
-        let acid = registry.find("Acid").unwrap();
-        let steam = registry.find("Steam").unwrap();
+        let acid = registry.find("Hydrochloric Acid").unwrap();
         let (device, queue) = headless();
         let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
@@ -1356,6 +1355,67 @@ mod tests {
         sim.paint_disk(CX, FLOOR - 96, 8, acid);
         let painted = snapshot(&sim).count(acid);
         run(&mut sim, 60);
+
+        let world = snapshot(&sim);
+        let surface = world.highest(WATER).expect("the pond is still there");
+        let deepest = world.lowest(acid).expect("some acid is left");
+        assert!(
+            deepest > surface + 10,
+            "the acid should have sunk into the pond, but gets no lower than row {deepest} \
+             against a surface at row {surface}"
+        );
+        assert!(
+            world.count(acid) < painted,
+            "some of the acid should have thinned into the water"
+        );
+        assert!(
+            world.count(WATER) > water_before,
+            "and the pond should have grown by what it took in"
+        );
+    }
+
+    #[test]
+    fn hydrochloric_acid_boils_off_lava_and_crusts_it() {
+        // Hydrochloric acid is mostly water, so lava does to it what it does
+        // to water: it flashes to steam, and the lava it touched crusts over.
+        let registry = with_plugins();
+        let acid = registry.find("Hydrochloric Acid").unwrap();
+        let steam = registry.find("Steam").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        sim.paint_disk(CX, FLOOR - 66, 20, LAVA);
+        run(&mut sim, 120);
+        let lava_before = snapshot(&sim).count(LAVA);
+        sim.paint_disk(CX, FLOOR - 126, 10, acid);
+        let painted = snapshot(&sim).count(acid);
+        run(&mut sim, 100);
+
+        let world = snapshot(&sim);
+        assert!(world.count(steam) > 0, "the acid should have boiled off");
+        assert!(world.count(acid) < painted, "and be spent by it");
+        assert!(
+            world.count(LAVA) < lava_before,
+            "some of the lava should have crusted over"
+        );
+    }
+
+    #[test]
+    fn sulfuric_acid_sinks_through_a_pond_and_boils_it() {
+        // Sulfuric acid is heavier still, so it sinks too, but it and water
+        // give off so much heat where they meet that both spit away as steam.
+        let registry = with_plugins();
+        let acid = registry.find("Sulfuric Acid").unwrap();
+        let steam = registry.find("Steam").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        basin(&mut sim, 50, 30, WATER);
+        run(&mut sim, 20);
+        let water_before = snapshot(&sim).count(WATER);
+        sim.paint_disk(CX, FLOOR - 96, 8, acid);
+        let painted = snapshot(&sim).count(acid);
+        run(&mut sim, 80);
 
         let world = snapshot(&sim);
         let surface = world.highest(WATER).expect("the pond is still there");
@@ -1380,29 +1440,148 @@ mod tests {
     }
 
     #[test]
-    fn acid_boils_off_lava_and_crusts_it() {
-        // Acid is mostly water, so lava does to it what it does to water: it
-        // flashes to steam, and the lava it touched crusts over.
+    fn sulfuric_acid_eats_stone_slower_than_hydrochloric() {
+        // The same puddle of each on the same stone floor, far enough apart
+        // not to meet. Hydrochloric acid digs in fast; sulfuric acid crusts
+        // the rock over with gypsum and gets much less far.
         let registry = with_plugins();
-        let acid = registry.find("Acid").unwrap();
-        let steam = registry.find("Steam").unwrap();
+        let hydrochloric = registry.find("Hydrochloric Acid").unwrap();
+        let sulfuric = registry.find("Sulfuric Acid").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        sim.fill(0, FLOOR - 40, GRID_W as i32 - 1, FLOOR, STONE);
+        // A wooden wall down the middle keeps the two apart. Hydrochloric
+        // acid leaves wood alone, and what sulfuric acid chars stays solid.
+        let wood = registry.find("Wood").unwrap();
+        sim.fill(CX - 3, FLOOR - 120, CX + 3, FLOOR - 41, wood);
+        let left = |world: &World| {
+            (0..GRID_W / 2)
+                .flat_map(|x| (0..GRID_H).map(move |y| (x, y)))
+                .filter(|&(x, y)| world.at(x, y) == STONE)
+                .count()
+        };
+        let right = |world: &World| {
+            (GRID_W / 2..GRID_W)
+                .flat_map(|x| (0..GRID_H).map(move |y| (x, y)))
+                .filter(|&(x, y)| world.at(x, y) == STONE)
+                .count()
+        };
+        let before = snapshot(&sim);
+        let (left_before, right_before) = (left(&before), right(&before));
+        sim.paint_disk(CX - 300, FLOOR - 60, 12, hydrochloric);
+        sim.paint_disk(CX + 300, FLOOR - 60, 12, sulfuric);
+        // Long enough for both to land and get going, not so long that the
+        // hydrochloric acid has all been spent.
+        run(&mut sim, 60);
+
+        let world = snapshot(&sim);
+        let by_hydrochloric = left_before - left(&world);
+        let by_sulfuric = right_before - right(&world);
+        assert!(by_sulfuric > 0, "sulfuric acid should still eat some stone");
+        assert!(
+            by_hydrochloric > by_sulfuric * 2,
+            "hydrochloric acid should have eaten far more stone, but ate {by_hydrochloric} \
+             cells to sulfuric's {by_sulfuric}"
+        );
+    }
+
+    #[test]
+    fn sulfuric_acid_chars_wood_and_leaves_it_standing() {
+        // Poured over a block of wood, sulfuric acid blackens it into char,
+        // which is a solid like the wood was and stays where the wood stood.
+        let registry = with_plugins();
+        let acid = registry.find("Sulfuric Acid").unwrap();
+        let wood = registry.find("Wood").unwrap();
+        let charcoal = registry.find("Char").unwrap();
+        let soaked = registry.find("Soaked Char").unwrap();
         let (device, queue) = headless();
         let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
-        sim.paint_disk(CX, FLOOR - 66, 20, LAVA);
-        run(&mut sim, 120);
-        let lava_before = snapshot(&sim).count(LAVA);
-        sim.paint_disk(CX, FLOOR - 126, 10, acid);
-        let painted = snapshot(&sim).count(acid);
-        run(&mut sim, 100);
+        sim.fill(CX - 15, FLOOR - 36, CX + 15, FLOOR - 6, wood);
+        let wood_before = snapshot(&sim).count(wood);
+        sim.paint_disk(CX, FLOOR - 60, 10, acid);
+        run(&mut sim, 200);
 
         let world = snapshot(&sim);
-        assert!(world.count(steam) > 0, "the acid should have boiled off");
-        assert!(world.count(acid) < painted, "and be spent by it");
+        let charred = world.count(charcoal) + world.count(soaked);
+        assert!(charred > 0, "the acid should have charred some of the wood");
+        assert!(world.count(wood) < wood_before, "and used up that wood");
+        for coal in [charcoal, soaked] {
+            if let Some(top) = world.highest(coal) {
+                assert!(
+                    top >= (FLOOR - 36) as u32,
+                    "char should stay where the wood was, but some got up to row {top}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sulfuric_acid_chars_deeper_the_more_of_it_there_is() {
+        // The acid soaks on into the wood through the char it makes, so a
+        // pool blackens it well below the surface, and a splash only skins
+        // it. Neither goes all the way through a thick slab. The two go on
+        // either side of one slab, far enough apart not to meet.
+        let registry = with_plugins();
+        let acid = registry.find("Sulfuric Acid").unwrap();
+        let wood = registry.find("Wood").unwrap();
+        let charcoal = registry.find("Char").unwrap();
+        let soaked = registry.find("Soaked Char").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let top = FLOOR - 80;
+        sim.fill(0, top, GRID_W as i32 - 1, FLOOR, wood);
+        let (splash, pool) = (CX - 600, CX + 600);
+        sim.paint_disk(splash, top - 20, 3, acid);
+        sim.paint_disk(pool, top - 50, 30, acid);
+        run(&mut sim, 1500);
+
+        let world = snapshot(&sim);
+        // How far below the slab's top the char reaches within 100 columns of
+        // where the acid landed.
+        let depth = |x: i32| {
+            (x - 100..x + 100)
+                .flat_map(|x| (top..=FLOOR).map(move |y| (x as u32, y as u32)))
+                .filter(|&(x, y)| [charcoal, soaked].contains(&world.at(x, y)))
+                .map(|(_, y)| y as i32 - top)
+                .max()
+                .unwrap_or(-1)
+        };
+        let (by_splash, by_pool) = (depth(splash), depth(pool));
+        assert!(by_splash >= 0, "the splash should have charred the surface");
         assert!(
-            world.count(LAVA) < lava_before,
-            "some of the lava should have crusted over"
+            by_pool > by_splash + 3,
+            "a pool should char deeper than a splash, but reached {by_pool} rows to the \
+             splash's {by_splash}"
         );
+        assert!(
+            by_pool < FLOOR - top,
+            "even a pool should not char right through the slab"
+        );
+        assert!(
+            world.count(acid) < 100,
+            "the pool should have soaked away into the char, but {} cells of it are left",
+            world.count(acid)
+        );
+    }
+
+    #[test]
+    fn hydrochloric_acid_leaves_wood_alone() {
+        // Only sulfuric acid is greedy enough for water to char wood.
+        let registry = with_plugins();
+        let acid = registry.find("Hydrochloric Acid").unwrap();
+        let wood = registry.find("Wood").unwrap();
+        let charcoal = registry.find("Char").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        sim.fill(0, FLOOR - 6, GRID_W as i32 - 1, FLOOR, wood);
+        let wood_before = snapshot(&sim).count(wood);
+        sim.paint_disk(CX, FLOOR - 40, 10, acid);
+        run(&mut sim, 200);
+
+        let world = snapshot(&sim);
+        assert_eq!(world.count(charcoal), 0);
+        assert_eq!(world.count(wood), wood_before);
     }
 
     #[test]

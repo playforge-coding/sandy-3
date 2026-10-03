@@ -108,6 +108,10 @@ pub struct MaterialInfo {
     /// whatever gust carries it off, is smoky rather than dusty. Read by
     /// [`crate::kernels::flow`].
     pub tint: bool,
+    /// Whether this material is left out of the picker and the number keys.
+    /// For an in-between state that only ever exists because another material
+    /// produces it, and that would make no sense painted on its own.
+    pub hidden: bool,
 }
 
 /// The density of an empty cell. It is an ordinary value in the same ordering as
@@ -183,10 +187,9 @@ pub fn rules() -> Vec<Rule> {
 
 impl MaterialInfo {
     /// Whether this material appears in the picker, and can therefore be
-    /// painted by hand. Everything currently can; a material that only ever
-    /// exists because another one produces it would return false here.
+    /// painted by hand. Everything can but a [`hidden`](Self::hidden) one.
     pub fn pickable(&self) -> bool {
-        true
+        !self.hidden
     }
 }
 

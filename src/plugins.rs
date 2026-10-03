@@ -126,7 +126,10 @@ pub const PLUGIN_DIR: &str = "plugins";
 /// and go through the same loader as a dropped file, which also makes them the
 /// worked examples of what a plugin can do.
 pub const BUILTIN: &[(&str, &str)] = &[
-    ("acid.js", include_str!("plugins/acid.js")),
+    // The acids come first so that they keep their place in the picker, right
+    // after the built-in five, and every rule that names them comes later.
+    ("hydrochloric.js", include_str!("plugins/hydrochloric.js")),
+    ("sulfuric.js", include_str!("plugins/sulfuric.js")),
     ("disk.js", include_str!("plugins/disk.js")),
     ("fan.js", include_str!("plugins/fan.js")),
     // Steam's rules name fire, so fire has to be registered first.
@@ -137,8 +140,11 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("wood.js", include_str!("plugins/wood.js")),
     // Smoke retunes wood's rules, so wood has to be in first.
     ("smoke.js", include_str!("plugins/smoke.js")),
-    // Black sand retunes a rule of acid's, so acid has to be in first.
+    // Black sand retunes a rule of hydrochloric acid's, so that has to be in
+    // first.
     ("blacksand.js", include_str!("plugins/blacksand.js")),
+    // Char's rules name wood, leaves, steam and sulfuric acid.
+    ("char.js", include_str!("plugins/char.js")),
     // The worlds only name materials when they are generated, so they could
     // go anywhere, but the panel lists them in this order.
     ("worlds.js", include_str!("plugins/worlds.js")),
@@ -1160,6 +1166,7 @@ fn material_from<'js>(ctx: &Ctx<'js>, spec: &Object<'js>) -> rquickjs::Result<Ma
         glow: optional(ctx, spec, "glow", false)?,
         draft: optional(ctx, spec, "draft", 0)?,
         tint: optional(ctx, spec, "tint", false)?,
+        hidden: optional(ctx, spec, "hidden", false)?,
     })
 }
 
@@ -1357,6 +1364,7 @@ mod tests {
         assert!(!info.windborne, "windborne defaults to false");
         assert_eq!(info.jitter, 0);
         assert_eq!(info.draft, 0, "draft defaults to zero");
+        assert!(info.pickable(), "hidden defaults to false");
 
         let rule = registry
             .rules()
@@ -1585,11 +1593,23 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{name}: {err}"));
         }
         let registry = plugins.registry();
-        let acid = registry.find("Acid").expect("acid.js adds Acid");
-        assert!(registry.materials()[acid as usize].liquid);
+        for name in ["Hydrochloric Acid", "Sulfuric Acid"] {
+            let acid = registry.find(name).expect("each acid has a plugin");
+            assert!(registry.materials()[acid as usize].liquid);
+            assert!(
+                registry.rules().iter().any(|rule| rule.trigger == acid),
+                "{name} should have rules that fire next to it"
+            );
+        }
+        // The acids keep the place the one acid had, right after the
+        // built-in five, so the number keys still reach them.
+        assert_eq!(registry.find("Hydrochloric Acid"), Some(6));
+        assert_eq!(registry.find("Sulfuric Acid"), Some(7));
+        assert!(registry.find("Char").is_some(), "char.js adds Char");
+        let soaked = registry.find("Soaked Char").expect("and the soaked kind");
         assert!(
-            registry.rules().iter().any(|rule| rule.trigger == acid),
-            "acid.js adds rules that fire next to acid"
+            !registry.materials()[soaked as usize].pickable(),
+            "soaked char is an in-between state, kept out of the picker"
         );
         drop(registry);
         assert_eq!(plugins.names(Kind::Brush), ["Disk", "Spray"]);

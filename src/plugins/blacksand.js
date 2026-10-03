@@ -10,7 +10,8 @@
 // molten rock from the water above. Stone would have done the same job on a
 // pool, but stone never moves, so where the lava was the one arriving it
 // made rafts at the waterline for the flow to spread out on and pebbles that
-// hung in the sea. Acid is mostly water and does the same.
+// hung in the sea. Hydrochloric acid is mostly water and does the same.
+// Sulfuric acid is not, and leaves the stone crust it always did.
 
 sandy.material({
     name: "Black Sand",
@@ -25,8 +26,9 @@ sandy.material({
     windborne: true,
 });
 
-// Replaces the rule in lava.rs and the one in acid.js, which each turned the
-// lava to stone; the water and the acid still boil off, in steam.js.
-for (const wet of ["Water", "Acid"]) {
+// Replaces the rule in lava.rs and the one in hydrochloric.js, which each
+// turned the lava to stone; the water and the acid still boil off, in
+// steam.js.
+for (const wet of ["Water", "Hydrochloric Acid"]) {
     sandy.rule({ actor: "Lava", trigger: wet, product: "Black Sand", look: "ortho", chance: 1 });
 }

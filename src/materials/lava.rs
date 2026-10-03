@@ -32,6 +32,7 @@ pub const INFO: MaterialInfo = MaterialInfo {
     glow: true,
     draft: 0,
     tint: false,
+    hidden: false,
 };
 
 pub const RULES: &[Rule] = &[Rule {

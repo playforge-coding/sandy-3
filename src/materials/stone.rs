@@ -18,4 +18,5 @@ pub const INFO: MaterialInfo = MaterialInfo {
     glow: false,
     draft: 0,
     tint: false,
+    hidden: false,
 };

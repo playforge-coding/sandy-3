@@ -7,12 +7,13 @@
 // pool moving and lifts loose sand it passes over, and the air it leaves
 // behind is stained white, so the updraft shows as a mist.
 //
-// Water boils where it touches fire or lava, and so does acid, which is
-// mostly water. The lava half retunes the built-in rule, which had the water
-// turn to stone along with the lava: the lava still crusts over, and the
-// water now boils off instead. Acid and water fizz into steam where they
-// meet. Steam that gathers under a stone or soil ceiling condenses back into
-// water and rains down again.
+// Water boils where it touches fire or lava, and so does hydrochloric acid,
+// which is mostly water. The lava half retunes the built-in rule, which had
+// the water turn to stone along with the lava: the lava still crusts over,
+// and the water now boils off instead. Sulfuric acid fumes away too, only
+// slower, and it and water spit into steam where they meet. Steam that
+// gathers under a stone or soil ceiling condenses back into water and rains
+// down again.
 
 const steam = sandy.material({
     name: "Steam",
@@ -40,17 +41,31 @@ const steam = sandy.material({
 sandy.rule({ actor: "Water", trigger: "Fire", product: steam, look: "around", chance: 1 });
 sandy.rule({ actor: "Water", trigger: "Lava", product: steam, look: "ortho", chance: 1 });
 
-// Acid is mostly water, so it boils on lava and fire just the same.
+// Hydrochloric acid is mostly water, so it boils on lava and fire just the
+// same.
 for (const hot of ["Lava", "Fire"]) {
-    sandy.rule({ actor: "Acid", trigger: hot, product: steam, look: "around", chance: 1 });
+    sandy.rule({ actor: "Hydrochloric Acid", trigger: hot, product: steam, look: "around", chance: 1 });
 }
 
-// Acid and water that meet give off heat, enough that the two spit and fizz
-// away as steam, a little at a time, until one of them is spent. So acid
-// dropped in a pond sinks through it bubbling, and a pond poured on acid
-// boils off the top of it.
-sandy.rule({ actor: "Acid", trigger: "Water", product: steam, look: "ortho", chance: 20 });
-sandy.rule({ actor: "Water", trigger: "Acid", product: steam, look: "ortho", chance: 20 });
+// Hydrochloric acid eating rock fizzes as it goes, so the acid a reaction
+// uses up goes off as a puff of vapour rather than just vanishing. This
+// replaces the rule in hydrochloric.js that left nothing behind.
+for (const rock of ["Stone", "Soil"]) {
+    sandy.rule({ actor: "Hydrochloric Acid", trigger: rock, product: steam, look: "around", chance: 12 });
+}
+
+// Sulfuric acid boils far hotter than water, so it lasts a while on lava
+// before it fumes off, and longer next to a flame, which is cooler. The
+// fumes are white, much like steam, and go the same way.
+sandy.rule({ actor: "Sulfuric Acid", trigger: "Lava", product: steam, look: "around", chance: 10 });
+sandy.rule({ actor: "Sulfuric Acid", trigger: "Fire", product: steam, look: "around", chance: 40 });
+
+// Sulfuric acid and water that meet give off a great deal of heat, enough
+// that the two spit and fizz away as steam, a little at a time, until one of
+// them is spent. So the acid dropped in a pond sinks through it bubbling,
+// and a pond poured on the acid boils off the top of it.
+sandy.rule({ actor: "Sulfuric Acid", trigger: "Water", product: steam, look: "ortho", chance: 20 });
+sandy.rule({ actor: "Water", trigger: "Sulfuric Acid", product: steam, look: "ortho", chance: 20 });
 
 // Thins away into the air over a few seconds.
 sandy.rule({ actor: steam, trigger: "Empty", product: "Empty", look: "around", chance: 300 });

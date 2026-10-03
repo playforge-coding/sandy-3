@@ -31,8 +31,9 @@ const fire = sandy.material({
 // about half a second and a blob of it thins from the edges in.
 sandy.rule({ actor: fire, trigger: "Empty", product: "Empty", look: "around", chance: 30 });
 
-// Water puts it out on contact, and so does acid, which is mostly water.
-// What that does to the water and the acid is in steam.js.
-for (const wet of ["Water", "Acid"]) {
+// Water puts it out on contact, and so does hydrochloric acid, which is
+// mostly water. What that does to the water and the acid is in steam.js.
+// Sulfuric acid is not mostly water and does not put it out.
+for (const wet of ["Water", "Hydrochloric Acid"]) {
     sandy.rule({ actor: fire, trigger: wet, product: "Empty", look: "around", chance: 1 });
 }

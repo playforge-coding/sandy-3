@@ -72,7 +72,8 @@ pub struct MaterialInfo {
     /// past any `passable` cell that is lighter than it, which is the single
     /// rule behind sand falling through air, sand sinking through water, and
     /// water floating on lava. Air is [`AIR_DENSITY`]; anything below that rises
-    /// instead of falling.
+    /// instead of falling, and anything less than 16 above it sinks into the
+    /// air only slowly, the way a heavy gas settles.
     pub density: u8,
     /// Whether this material moves under its own weight. False for air and for
     /// solids, which is what keeps a hillside of soil standing.

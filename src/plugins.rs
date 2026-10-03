@@ -145,6 +145,11 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("blacksand.js", include_str!("plugins/blacksand.js")),
     // Char's rules name wood, leaves, steam and sulfuric acid.
     ("char.js", include_str!("plugins/char.js")),
+    // The gas the two acids give off between them.
+    (
+        "hydrogenchloride.js",
+        include_str!("plugins/hydrogenchloride.js"),
+    ),
     // The worlds only name materials when they are generated, so they could
     // go anywhere, but the panel lists them in this order.
     ("worlds.js", include_str!("plugins/worlds.js")),
@@ -1610,6 +1615,14 @@ mod tests {
         assert!(
             !registry.materials()[soaked as usize].pickable(),
             "soaked char is an in-between state, kept out of the picker"
+        );
+        let gas = registry
+            .find("Hydrogen Chloride")
+            .expect("hydrogenchloride.js adds the gas");
+        let air = registry.materials()[0].density;
+        assert!(
+            registry.materials()[gas as usize].density > air,
+            "the gas is heavier than air, so it sinks"
         );
         drop(registry);
         assert_eq!(plugins.names(Kind::Brush), ["Disk", "Spray"]);

@@ -28,11 +28,11 @@ Painted from the on-screen picker, or with the number keys:
 |----------|--------------|-------|
 | **Sand** | powder, falls and piles | leans in a breeze; a gust lifts it off the ground and carries it |
 | **Stone** | solid, immovable | |
-| **Water** | liquid, runny | finds its level fast; boils to steam on fire or lava, quenching the lava to black sand; spits into steam with sulfuric acid, and thins hydrochloric acid out into more of itself |
+| **Water** | liquid, runny | finds its level fast; boils to steam on fire or lava, quenching the lava to black sand; spits into steam with sulfuric acid, and thins hydrochloric acid out into more of itself; soaks up hydrogen chloride and turns to hydrochloric acid |
 | **Lava** | liquid, very thick | heaps into a mound and oozes rather than runs; glows; quenched to black sand by water or hydrochloric acid, which skins a pool over and sinks under a flow that reaches the sea; crusts over to stone under sulfuric acid |
 | **Soil** | solid, immovable | terrain; a hillside of it holds its shape |
-| **Hydrochloric Acid** | liquid, runny | a little thicker than water and heavier, so it sinks to the bottom of a pond, thinning into it as it goes; eats through stone and soil fast, fizzing as it does; boils off on lava or fire, quenching the lava as water does, and puts fire out; leaves wood alone |
-| **Sulfuric Acid** | liquid, thick | oily, slow to level, and heavy enough to sink under water and hydrochloric acid; spits into steam with water; eats stone and soil slowly; chars wood and leaves, soaking on in through the char so a pool blackens much deeper than a splash; fumes away on lava or fire only slowly, and crusts lava over to stone |
+| **Hydrochloric Acid** | liquid, runny | a little thicker than water and heavier, so it sinks to the bottom of a pond, thinning into it as it goes; eats through stone and soil fast, fizzing as it does; boils off on lava or fire, quenching the lava as water does, and puts fire out; leaves wood alone; gives up its gas where it touches sulfuric acid |
+| **Sulfuric Acid** | liquid, thick | oily, slow to level, and heavy enough to sink under water and hydrochloric acid; spits into steam with water; pulls hydrogen chloride gas out of hydrochloric acid; eats stone and soil slowly; chars wood and leaves, soaking on in through the char so a pool blackens much deeper than a splash; fumes away on lava or fire only slowly, and crusts lava over to stone |
 | **Fire** | gas, rises | flickers out in about half a second; boils water; heats the air above it |
 | **Steam** | gas, rises | boiled off water or either acid by fire or lava, and given off by the acids as they work; heats the air above it and mists it white; thins away, or condenses on a ceiling and rains |
 | **Wood** | solid, immovable | a tree trunk; catches from fire or lava, slowly; sulfuric acid chars it |
@@ -40,8 +40,9 @@ Painted from the on-screen picker, or with the number keys:
 | **Smoke** | gas, rises | given off by wood and leaves as they burn, but not by fire alone; rises slower than steam and lasts longer; stains the air it passes through |
 | **Black Sand** | powder, falls and piles | the glassy grit lava shatters into where water quenches it; as heavy as sand |
 | **Char** | solid, immovable | what sulfuric acid leaves of wood and leaves, standing where they stood; acid lying on it soaks in; burns, slower than wood and with no smoke |
+| **Hydrogen Chloride** | gas, sinks slowly | given off where the two acids meet, bubbling up out of the hydrochloric acid; heavier than air, so it settles like a fog, drifts on the breeze, then creeps along the ground and pools in hollows; stains the air a pale mist; dissolves into water, turning it to acid |
 
-The last nine come from the built-in plugins (see [Plugins](#plugins)), and
+The last ten come from the built-in plugins (see [Plugins](#plugins)), and
 that is the order the picker lists them in after the five above.
 
 Fire and steam are ordinary tiles that rise instead of fall, being lighter
@@ -54,6 +55,11 @@ through the canopy and works its way down the trunk, and the fire it makes
 burns out as it reaches the open air. Some of what burns goes up as smoke
 instead. Smoke stains the air it sits in, and the stain drifts off on the
 wind, so a burning tree hangs in a grey haze and a gust carries it away.
+
+Hydrogen chloride is the one gas that sinks. It is heavier than the air, but
+only a little, so rather than falling like sand it settles slowly, riding any
+breeze on the way down, and once it is down it spreads out along the ground
+and fills whatever low places it finds.
 
 ## Brushes and tools
 
@@ -247,12 +253,13 @@ signing identity to go anywhere, so it is not released here.
 A plugin is one JavaScript file. Drop it on the window and it loads on the
 spot. Leave it in a `plugins` folder in the directory the game is run from
 (on a phone, the app's own folder; see [On a phone](#on-a-phone)) and it
-loads at startup. Thirteen are built into the binary and always there,
+loads at startup. Fourteen are built into the binary and always there,
 from [`src/plugins/`](src/plugins/): `hydrochloric.js` and `sulfuric.js`
-add the two acids, `fire.js` and `steam.js` add the two gases, `wood.js` adds
+add the two acids, `fire.js` and `steam.js` add fire and steam, `wood.js` adds
 wood and leaves and the rules that make them burn, `smoke.js` adds what they
 give off as they do, `blacksand.js` adds what lava becomes where water
-quenches it, `char.js` adds what sulfuric acid leaves of wood, `disk.js` is
+quenches it, `char.js` adds what sulfuric acid leaves of wood,
+`hydrogenchloride.js` adds the gas the two acids give off, `disk.js` is
 the plain brush,
 `spray.js` a brush that sprinkles grains, `fan.js` a tool that blows an
 updraft, `worlds.js` the four landscapes and `caverns.js` the fifth. They
@@ -535,6 +542,7 @@ src/
 │   ├── smoke.js      a gas, and the rules that char fuel into it
 │   ├── blacksand.js  a powder, and the rule that quenches lava into it
 │   ├── char.js       a solid, and the rules that soak acid into wood to make it
+│   ├── hydrogenchloride.js  a gas that sinks, and the rules that make and dissolve it
 │   ├── disk.js       the plain brush
 │   ├── spray.js      a brush
 │   ├── fan.js        a tool
@@ -764,7 +772,10 @@ then shows. `hidden` keeps a material out of the picker and off the number
 keys, for an in-between state that only another material should make, like
 the soaked char that carries sulfuric acid into wood.
 A density below air's makes a material rise instead of fall, and one that is
-also a liquid licks sideways as it climbs, which is all a gas is here.
+also a liquid licks sideways as it climbs, which is all a gas is here. One a
+little above air's, less than 16 more, sinks into the air slowly, with odds
+that grow with the difference, and drifts about once it has landed rather
+than running flat: a heavy gas.
 
 ## Not here yet
 

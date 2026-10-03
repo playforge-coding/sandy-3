@@ -1585,6 +1585,121 @@ mod tests {
     }
 
     #[test]
+    fn hydrogen_chloride_settles_slowly_onto_the_ground() {
+        // The gas is heavier than air, but only just, so it sinks like a fog
+        // rather than falling like sand. The same blob of each goes in at the
+        // same height: by the time the sand is down, the gas should still be
+        // mostly up in the air, and given long enough it should get to the
+        // ground too.
+        let registry = with_plugins();
+        let gas = registry.find("Hydrogen Chloride").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        let start = FLOOR - 300;
+        sim.paint_disk(CX - 400, start, 10, gas);
+        sim.paint_disk(CX + 400, start, 10, SAND);
+        let painted = snapshot(&sim).count(gas);
+        let middle = |world: &World, material: MaterialId| {
+            let rows: Vec<u32> = (0..GRID_H)
+                .flat_map(|y| (0..GRID_W).map(move |x| (x, y)))
+                .filter(|&(x, y)| world.at(x, y) == material)
+                .map(|(_, y)| y)
+                .collect();
+            rows.iter().sum::<u32>() as i32 / rows.len().max(1) as i32
+        };
+        run(&mut sim, 150);
+
+        let world = snapshot(&sim);
+        let (gas_row, sand_row) = (middle(&world, gas), middle(&world, SAND));
+        assert!(
+            sand_row > FLOOR - 60,
+            "the sand should be down by now, but is still around row {sand_row}"
+        );
+        assert!(
+            gas_row < sand_row - 100,
+            "the gas should be settling far more slowly, but is around row {gas_row} to the \
+             sand's {sand_row}"
+        );
+        assert!(gas_row > start, "but it should be on its way down");
+
+        run(&mut sim, 750);
+        let world = snapshot(&sim);
+        let lowest = world
+            .lowest(gas)
+            .expect("some of the gas should still be about");
+        assert!(
+            lowest as i32 >= FLOOR - 8,
+            "the gas should have reached the ground, but gets no lower than row {lowest}"
+        );
+        assert!(
+            world.count(gas) > painted / 4,
+            "and not have all thinned away on the way"
+        );
+    }
+
+    #[test]
+    fn the_two_acids_give_off_hydrogen_chloride() {
+        // Hydrochloric acid poured on sulfuric acid loses its gas to it. The
+        // sulfuric acid sinks, so the gas comes off underneath and has to
+        // bubble up through the hydrochloric acid to get out.
+        let registry = with_plugins();
+        let hydrochloric = registry.find("Hydrochloric Acid").unwrap();
+        let sulfuric = registry.find("Sulfuric Acid").unwrap();
+        let gas = registry.find("Hydrogen Chloride").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        basin(&mut sim, 50, 15, sulfuric);
+        run(&mut sim, 20);
+        sim.paint_disk(CX, FLOOR - 60, 10, hydrochloric);
+        let painted = snapshot(&sim).count(hydrochloric);
+        run(&mut sim, 150);
+
+        let world = snapshot(&sim);
+        assert!(world.count(gas) > 0, "the acids should have given off gas");
+        assert!(
+            world.count(hydrochloric) < painted,
+            "and the hydrochloric acid should be what it came out of"
+        );
+        let top = world.highest(gas).unwrap();
+        let liquid = world.highest(hydrochloric).unwrap_or(GRID_H);
+        assert!(
+            top < liquid,
+            "the gas should have bubbled up out of the acid, but gets no higher than row {top} \
+             under acid at row {liquid}"
+        );
+    }
+
+    #[test]
+    fn water_soaks_up_hydrogen_chloride_into_acid() {
+        // The gas settles on a pond and dissolves into it, and the water it
+        // dissolves in turns to hydrochloric acid.
+        let registry = with_plugins();
+        let gas = registry.find("Hydrogen Chloride").unwrap();
+        let acid = registry.find("Hydrochloric Acid").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        basin(&mut sim, 50, 30, WATER);
+        run(&mut sim, 20);
+        sim.paint_disk(CX, FLOOR - 60, 15, gas);
+        let painted = snapshot(&sim).count(gas);
+        run(&mut sim, 300);
+
+        let world = snapshot(&sim);
+        assert!(
+            world.count(acid) > 0,
+            "the pond should have turned some of the gas into acid"
+        );
+        assert!(
+            world.count(gas) < painted / 2,
+            "and soaked up most of the gas doing it, but {} of {painted} cells are left",
+            world.count(gas)
+        );
+    }
+
+    #[test]
     fn a_material_from_a_script_reaches_the_kernels_through_set_tables() {
         // A plugin material is registered after the world exists, so it only
         // gets to the GPU through `set_tables`. Acid from a script should then

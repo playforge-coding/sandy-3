@@ -461,6 +461,35 @@ pub fn movement(
         0u32
     }
 
+    /// Whether a cell should sink into the one under it this pass: [`trades`],
+    /// with one exception. A gas only a little heavier than the air, sinking
+    /// into it, only does so on some passes, with odds that grow with how much
+    /// heavier it is, from none for the air itself to every pass for a cell
+    /// sixteen heavier. So a heavy gas settles slowly, the way a fog does,
+    /// rather than pouring down like water, and while it is settling the
+    /// lightest breeze carries it, since it still has room to fall. `thin` is
+    /// the air's density, and the air is the one passable thing that does not
+    /// move under its own weight, which is how it is told apart.
+    fn sinks(
+        top_density: u32,
+        top_flags: u32,
+        low_density: u32,
+        low_flags: u32,
+        thin: u32,
+        roll: u32,
+    ) -> u32 {
+        if trades(top_density, top_flags, low_density, low_flags) == 0u32 {
+            return 0u32;
+        }
+        if (low_flags & 1u32) != 0u32 || low_density != thin || top_density >= thin + 16u32 {
+            return 1u32;
+        }
+        if roll >= (top_density - thin) * 16u32 {
+            return 0u32;
+        }
+        1u32
+    }
+
     /// Whether a liquid cell wants to creep one place in the direction
     /// `heading` this pass: `1` for right, `0` for left.
     ///
@@ -473,8 +502,11 @@ pub fn movement(
     /// distance and left a poured pool humped for many seconds. A gas has no
     /// level to find, so it takes a fresh coin for its heading each pass
     /// instead and drifts, which is what keeps a flame licking about rather
-    /// than leaning steadily one way. `thin` is the air's density, which is
-    /// what tells the two apart.
+    /// than leaning steadily one way. A gas is anything lighter than the air,
+    /// or heavier by less than [`sinks`] lets fall at full speed, so a heavy
+    /// gas that has settled drifts about along the ground rather than running
+    /// flat like water. `thin` is the air's density, which is what tells them
+    /// apart.
     fn wants(
         cell: u32,
         density: u32,
@@ -490,7 +522,7 @@ pub fn movement(
             return 0u32;
         }
         let mut way = (cell >> 16u32) & 1u32;
-        if density < thin {
+        if density < thin + 16u32 {
             way = coin;
         }
         if way == heading {
@@ -743,6 +775,9 @@ pub fn movement(
     let roll_slump = coins & 255u32;
     let coin_top = (coins >> 8u32) & 1u32;
     let coin_low = (coins >> 9u32) & 1u32;
+    // And the odds of a heavy gas settling this pass, one per column.
+    let roll_sink_left = (coins >> 16u32) & 255u32;
+    let roll_sink_right = (coins >> 24u32) & 255u32;
     let thin = props[0u32];
 
     // The wind at the block: the day's prevailing breeze plus whatever the
@@ -799,7 +834,15 @@ pub fn movement(
     // because a grain that has just fallen has had its move for this pass and
     // must not then also roll off to the side.
     let mut fell_left = 0u32;
-    if held_left == 0u32 && trades(props[pa], props[pa + 1u32], props[pc], props[pc + 1u32]) == 1u32
+    if held_left == 0u32
+        && sinks(
+            props[pa],
+            props[pa + 1u32],
+            props[pc],
+            props[pc + 1u32],
+            thin,
+            roll_sink_left,
+        ) == 1u32
     {
         let cell = a;
         a = c;
@@ -814,7 +857,14 @@ pub fn movement(
     }
     let mut fell_right = 0u32;
     if held_right == 0u32
-        && trades(props[pb], props[pb + 1u32], props[pd], props[pd + 1u32]) == 1u32
+        && sinks(
+            props[pb],
+            props[pb + 1u32],
+            props[pd],
+            props[pd + 1u32],
+            thin,
+            roll_sink_right,
+        ) == 1u32
     {
         let cell = b;
         b = d;
@@ -838,7 +888,14 @@ pub fn movement(
             if held_left == 0u32
                 && fell_left == 0u32
                 && slumps(props[pa + 1u32], props[pa + 3u32], roll_slump) == 1u32
-                && trades(props[pa], props[pa + 1u32], props[pd], props[pd + 1u32]) == 1u32
+                && sinks(
+                    props[pa],
+                    props[pa + 1u32],
+                    props[pd],
+                    props[pd + 1u32],
+                    thin,
+                    roll_sink_left,
+                ) == 1u32
             {
                 let cell = a;
                 a = d;
@@ -855,7 +912,14 @@ pub fn movement(
             if held_right == 0u32
                 && fell_right == 0u32
                 && slumps(props[pb + 1u32], props[pb + 3u32], roll_slump) == 1u32
-                && trades(props[pb], props[pb + 1u32], props[pc], props[pc + 1u32]) == 1u32
+                && sinks(
+                    props[pb],
+                    props[pb + 1u32],
+                    props[pc],
+                    props[pc + 1u32],
+                    thin,
+                    roll_sink_right,
+                ) == 1u32
             {
                 let cell = b;
                 b = c;

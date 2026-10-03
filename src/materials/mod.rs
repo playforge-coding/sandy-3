@@ -102,6 +102,12 @@ pub struct MaterialInfo {
     /// wind field and stands in its own updraft, which is what lifts loose
     /// sand it passes over. Read by [`crate::kernels::flow`].
     pub draft: u8,
+    /// Whether the air this material sits in takes on its colour. The tint
+    /// rides along with the wind and fades as it goes, and the haze that shows
+    /// moving air is drawn in it, so the updraft over a plume of smoke, and
+    /// whatever gust carries it off, is smoky rather than dusty. Read by
+    /// [`crate::kernels::flow`].
+    pub tint: bool,
 }
 
 /// The density of an empty cell. It is an ordinary value in the same ordering as

@@ -1,10 +1,11 @@
 // Steam: what water becomes when it meets something hot.
 //
 // It is a tile like any other: it rises through the air, drifts, rides a
-// gust, and thins away after a few seconds. The one thing it does to the
-// world around it is warm the air, so a plume of it pushes upwards on the
-// wind field and stands in its own updraft, which sets the air above a
-// boiling pool moving and lifts loose sand it passes over.
+// gust, and thins away after a few seconds. What it does to the world around
+// it is warm the air and mist it. A plume of it pushes upwards on the wind
+// field and stands in its own updraft, which sets the air above a boiling
+// pool moving and lifts loose sand it passes over, and the air it leaves
+// behind is stained white, so the updraft shows as a mist.
 //
 // Water boils where it touches fire or lava, and so does acid, which is
 // mostly water. The lava half retunes the built-in rule, which had the water
@@ -29,6 +30,9 @@ const steam = sandy.material({
     glow: false,
     // Warm: pushes the air it sits in upwards, in hundredths of a cell a tick.
     draft: 50,
+    // Stains the air it sits in, so the updraft over a boiling pool shows as
+    // a white mist that drifts off on the wind.
+    tint: true,
 });
 
 // Water boils on contact with fire, and with lava, which loads before this

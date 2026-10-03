@@ -425,6 +425,7 @@ impl Renderer {
                 storage_entry(1),
                 uniform_entry(2),
                 storage_entry(3),
+                storage_entry(4),
             ],
         });
         let bgl_in = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -469,6 +470,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: sim.wind().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: sim.tint().as_entire_binding(),
                 },
             ],
         });

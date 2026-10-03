@@ -99,6 +99,8 @@ pub const FLAG_WINDBORNE: u32 = 8;
 /// Read by the renderer rather than by a kernel: a glowing cell is picked up by
 /// the bloom pass.
 pub const FLAG_GLOW: u32 = 16;
+/// The air a tinting material sits in takes on its colour; see [`flow`].
+pub const FLAG_TINT: u32 = 32;
 
 /// How many [`movement`] passes make up one tick. Each pass moves a cell at most
 /// one place, so this is roughly how many cells a grain falls per tick. An odd
@@ -137,10 +139,14 @@ pub const WIND_DECAY: f32 = 0.995;
 /// of air knots itself into a whirlwind.
 pub const SWIRL: f32 = 0.2;
 
+/// How much of its tint the air keeps from one tick to the next, so a stain
+/// carried off by a gust fades out over a couple of seconds. See [`flow`].
+pub const TINT_FADE: f32 = 0.985;
+
 /// The numbers above, packed the way the kernels that read them take them: the
-/// top speed, the decay, the swirl, and a spare.
+/// top speed, the decay, the swirl, and how fast a tint fades.
 pub fn weather() -> [f32; 4] {
-    [WIND_MAX, WIND_DECAY, SWIRL, 0.0]
+    [WIND_MAX, WIND_DECAY, SWIRL, TINT_FADE]
 }
 
 /// Peak strength of the prevailing breeze, in cells per tick. Kept well under
@@ -208,6 +214,9 @@ fn props_row(info: &MaterialInfo, start: u32, count: u32) -> [u32; PROPS_STRIDE]
     }
     if info.glow {
         flags |= FLAG_GLOW;
+    }
+    if info.tint {
+        flags |= FLAG_TINT;
     }
     let [r, g, b] = info.color;
     let color = r as u32 | (g as u32) << 8 | (b as u32) << 16 | (info.jitter as u32) << 24;
@@ -1259,6 +1268,15 @@ pub fn gust(
 /// has to make room for that air above, so a plume stands in a column of
 /// updraft that reaches well past the plume itself.
 ///
+/// The air also carries a tint, which is carried along from `tint_src` into
+/// `tint_dst` exactly as the wind is and fades by the last number in
+/// `weather`. A block with a tinting material in it (the flag 32 in the props
+/// table) is pulled a quarter of the way to that material's colour every
+/// tick, so a plume of smoke stains the air it sits in and the stain drifts
+/// off on whatever wind there is. The tint is sRGB with its strength in the
+/// fourth component, and the colour is kept multiplied by that strength, so
+/// blending and fading it are plain sums.
+///
 /// `shape` is the wind grid's width and height, then the world's.
 #[kernel(workgroup_size(16, 16))]
 pub fn flow(
@@ -1268,6 +1286,8 @@ pub fn flow(
     props: &[u32],
     shape: &Vec4<u32>,
     weather: &Vec4<f32>,
+    tint_src: &[Vec4<f32>],
+    tint_dst: &mut [Vec4<f32>],
 ) {
     let width = shape.x;
     let height = shape.y;
@@ -1275,6 +1295,7 @@ pub fn flow(
     let grid_h = shape.w;
     let top = weather.x;
     let decay = weather.y;
+    let fade = weather.w;
 
     let x = global_id().x;
     let y = global_id().y;
@@ -1297,6 +1318,9 @@ pub fn flow(
     // is the most of its four.
     let mut porosity = 0.0;
     let mut draft = 0u32;
+    // The colour of a tinting material in the block, if there is one.
+    let mut stain = 0u32;
+    let mut stained = 0u32;
     for corner in 0..4u32 {
         let mut cx = gx0;
         if (corner & 1u32) != 0u32 {
@@ -1316,9 +1340,14 @@ pub fn flow(
             }
         }
         draft = max(draft, props[material * 8u32 + 4u32]);
+        if (flags & 32u32) != 0u32 {
+            stain = props[material * 8u32 + 2u32];
+            stained = 1u32;
+        }
     }
     if porosity == 0.0 {
         dst[index] = vec2(0.0, 0.0);
+        tint_dst[index] = vec4(0.0, 0.0, 0.0, 0.0);
         return;
     }
 
@@ -1358,6 +1387,29 @@ pub fn flow(
     }
 
     dst[index] = vec2(vx, vy);
+
+    // The tint comes from the same place the air did, blended the same way.
+    let t00 = tint_src[y0 * width + x0];
+    let t10 = tint_src[y0 * width + x1];
+    let t01 = tint_src[y1 * width + x0];
+    let t11 = tint_src[y1 * width + x1];
+    let wa = (1.0 - tx) * (1.0 - ty) * fade;
+    let wb = tx * (1.0 - ty) * fade;
+    let wc = (1.0 - tx) * ty * fade;
+    let wd = tx * ty * fade;
+    let mut r = t00.x * wa + t10.x * wb + t01.x * wc + t11.x * wd;
+    let mut g = t00.y * wa + t10.y * wb + t01.y * wc + t11.y * wd;
+    let mut b = t00.z * wa + t10.z * wb + t01.z * wc + t11.z * wd;
+    let mut a = t00.w * wa + t10.w * wb + t01.w * wc + t11.w * wd;
+    if stained != 0u32 {
+        // A quarter of the way to the material's colour at full strength.
+        let take = 0.25;
+        r = r + ((stain & 255u32) as f32 / 255.0 - r) * take;
+        g = g + (((stain >> 8u32) & 255u32) as f32 / 255.0 - g) * take;
+        b = b + (((stain >> 16u32) & 255u32) as f32 / 255.0 - b) * take;
+        a = a + (1.0 - a) * take;
+    }
+    tint_dst[index] = vec4(r, g, b, a);
 }
 
 /// Half a relaxation sweep towards the pressure that would make the wind
@@ -1568,8 +1620,19 @@ pub fn project(
 /// Reads `src` and writes `dst`, since a cell looks at its neighbours' wind
 /// and could otherwise see one half-written. `shape` is the wind grid's width
 /// and height.
+///
+/// The tint the air carries goes across from `tint_src` to `tint_dst`
+/// unchanged, so that it is in the other buffer of its pair ready for
+/// [`flow`] to carry it back, the way the wind is.
 #[kernel(workgroup_size(16, 16))]
-pub fn swirl(src: &[Vec2<f32>], dst: &mut [Vec2<f32>], shape: &Vec4<u32>, weather: &Vec4<f32>) {
+pub fn swirl(
+    src: &[Vec2<f32>],
+    dst: &mut [Vec2<f32>],
+    shape: &Vec4<u32>,
+    weather: &Vec4<f32>,
+    tint_src: &[Vec4<f32>],
+    tint_dst: &mut [Vec4<f32>],
+) {
     let width = shape.x;
     let height = shape.y;
     let strength = weather.z;
@@ -1653,4 +1716,5 @@ pub fn swirl(src: &[Vec2<f32>], dst: &mut [Vec2<f32>], shape: &Vec4<u32>, weathe
     let push = strength * here / size;
     let v = src[index];
     dst[index] = vec2(v.x + push * gy, v.y - push * gx);
+    tint_dst[index] = tint_src[index];
 }

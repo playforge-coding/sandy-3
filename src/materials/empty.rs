@@ -21,4 +21,5 @@ pub const INFO: MaterialInfo = MaterialInfo {
     windborne: false,
     glow: false,
     draft: 0,
+    tint: false,
 };

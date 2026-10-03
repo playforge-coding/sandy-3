@@ -135,6 +135,8 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("steam.js", include_str!("plugins/steam.js")),
     // Wood's rules name fire too.
     ("wood.js", include_str!("plugins/wood.js")),
+    // Smoke retunes wood's rules, so wood has to be in first.
+    ("smoke.js", include_str!("plugins/smoke.js")),
     // Black sand retunes a rule of acid's, so acid has to be in first.
     ("blacksand.js", include_str!("plugins/blacksand.js")),
     // The worlds only name materials when they are generated, so they could
@@ -1157,6 +1159,7 @@ fn material_from<'js>(ctx: &Ctx<'js>, spec: &Object<'js>) -> rquickjs::Result<Ma
         windborne: optional(ctx, spec, "windborne", false)?,
         glow: optional(ctx, spec, "glow", false)?,
         draft: optional(ctx, spec, "draft", 0)?,
+        tint: optional(ctx, spec, "tint", false)?,
     })
 }
 

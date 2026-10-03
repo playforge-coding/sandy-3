@@ -246,6 +246,11 @@ pub struct Simulation {
     wind: wgpu::Buffer,
     /// The wind's other half, for the same reason `scratch` exists.
     wind_scratch: wgpu::Buffer,
+    /// The colour the air carries, one premultiplied sRGB `vec4<f32>` per
+    /// wind cell: what a plume of smoke stains it with. It rides along with
+    /// the wind and bounces through its own pair of buffers the same way.
+    tint: wgpu::Buffer,
+    tint_scratch: wgpu::Buffer,
     /// The pressure the solve is relaxing towards, kept between ticks so each
     /// tick starts from the last one's answer. The solve works in place, so
     /// there is no other half.
@@ -319,6 +324,9 @@ impl Simulation {
         // calm.
         let wind = storage("wind", wind_count * 8);
         let wind_scratch = storage("wind scratch", wind_count * 8);
+        // A `vec4<f32>` per wind cell. Zero is no tint at all.
+        let tint = storage("tint", wind_count * 16);
+        let tint_scratch = storage("tint scratch", wind_count * 16);
         // One `f32` per wind cell.
         let pressure = storage("pressure", wind_count * 4);
         // Measured afresh every tick, so like the rules table it is only ever
@@ -401,11 +409,23 @@ impl Simulation {
         // The wind goes out through `wind_scratch` in the swirl and comes back
         // into `wind` in the flow, and the solve and the projection then work
         // on it in place, so the live field is in the same buffer at the end
-        // of a tick as at the start.
-        let swirl_bind = swirl.bind(device, &[&wind, &wind_scratch, &shape, &weather]);
+        // of a tick as at the start. The tint takes the same trip.
+        let swirl_bind = swirl.bind(
+            device,
+            &[&wind, &wind_scratch, &shape, &weather, &tint, &tint_scratch],
+        );
         let flow_bind = flow.bind(
             device,
-            &[&wind_scratch, &wind, &cells, &props, &shape, &weather],
+            &[
+                &wind_scratch,
+                &wind,
+                &cells,
+                &props,
+                &shape,
+                &weather,
+                &tint_scratch,
+                &tint,
+            ],
         );
         let pressure_bind = steps.each_ref().map(|step| {
             pressure_step.bind(device, &[&pressure, &divergence_field, &wind, &shape, step])
@@ -440,6 +460,8 @@ impl Simulation {
             props,
             wind,
             wind_scratch,
+            tint,
+            tint_scratch,
             pressure,
             react_world,
             move_world,
@@ -483,6 +505,12 @@ impl Simulation {
     /// `vec2<f32>` per wind cell, `wind_width` across.
     pub fn wind(&self) -> &wgpu::Buffer {
         &self.wind
+    }
+
+    /// The colour the air carries, for the renderer to draw the haze in. One
+    /// premultiplied sRGB `vec4<f32>` per wind cell, laid out like the wind.
+    pub fn tint(&self) -> &wgpu::Buffer {
+        &self.tint
     }
 
     /// How many ticks the world has run.
@@ -563,6 +591,13 @@ impl Simulation {
     /// world.
     pub fn read_wind(&self) -> Result<Vec<[f32; 2]>, String> {
         self.read_buffer(&self.wind, 0, self.wind.size())
+    }
+
+    /// The tint the air carries, read back: one premultiplied sRGB
+    /// `[r, g, b, strength]` per wind cell, laid out like the wind.
+    #[cfg(test)]
+    pub fn read_tint(&self) -> Result<Vec<[f32; 4]>, String> {
+        self.read_buffer(&self.tint, 0, self.tint.size())
     }
 
     /// `size` bytes of one of the buffers from `offset`, read back into main
@@ -805,6 +840,8 @@ impl Simulation {
         encoder.clear_buffer(&self.scratch, 0, None);
         encoder.clear_buffer(&self.wind, 0, None);
         encoder.clear_buffer(&self.wind_scratch, 0, None);
+        encoder.clear_buffer(&self.tint, 0, None);
+        encoder.clear_buffer(&self.tint_scratch, 0, None);
         encoder.clear_buffer(&self.pressure, 0, None);
         self.queue.submit([encoder.finish()]);
     }
@@ -1676,6 +1713,102 @@ mod tests {
             left < fuel / 2,
             "the fire should have taken most of the tree, but {left} of {fuel} cells are left"
         );
+    }
+
+    #[test]
+    fn only_something_burning_gives_off_smoke() {
+        // Smoke comes from fuel, not from fire itself. A flame held in the
+        // open air gives off none, but held under a tree it chars some of the
+        // wood and leaves into smoke, which rises past the top of the tree.
+        let registry = with_plugins();
+        let fire = registry.find("Fire").unwrap();
+        let smoke = registry.find("Smoke").unwrap();
+        let wood = registry.find("Wood").unwrap();
+        let leaves = registry.find("Leaves").unwrap();
+        let (device, queue) = headless();
+
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        for _ in 0..60 {
+            sim.paint_disk(CX, FLOOR - 31, 6, fire);
+            sim.step();
+            assert_eq!(snapshot(&sim).count(smoke), 0, "fire alone made smoke");
+        }
+
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        for y in (FLOOR - 96)..(FLOOR - 36) {
+            sim.paint_disk(CX, y, 1, wood);
+        }
+        sim.paint_disk(CX, FLOOR - 106, 14, leaves);
+        let canopy = (FLOOR - 120) as u32;
+
+        let mut most = 0;
+        let mut highest = u32::MAX;
+        for tick in 0..600 {
+            if tick < 60 {
+                sim.paint_disk(CX, FLOOR - 31, 6, fire);
+            }
+            sim.step();
+            if tick % 20 == 0 {
+                let world = snapshot(&sim);
+                most = most.max(world.count(smoke));
+                if let Some(top) = world.highest(smoke) {
+                    highest = highest.min(top);
+                }
+            }
+        }
+        assert!(
+            most > 20,
+            "a burning tree should smoke, but at most {most} cells did"
+        );
+        assert!(
+            highest < canopy,
+            "the smoke should have risen past the tree, but it only got to row {highest}"
+        );
+    }
+
+    #[test]
+    fn smoke_stains_the_air_it_rises_through_and_fire_does_not() {
+        // Smoke is a tinting material: the air it sits in takes on its
+        // colour, which the haze is then drawn in. Fire is not, so a flame
+        // leaves the air as it was.
+        let registry = with_plugins();
+        let smoke = registry.find("Smoke").unwrap();
+        let fire = registry.find("Fire").unwrap();
+        let (device, queue) = headless();
+        let strongest = |sim: &Simulation| {
+            sim.read_tint()
+                .expect("read the tint back")
+                .iter()
+                .fold(0.0f32, |most, t| most.max(t[3]))
+        };
+
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        sim.paint_disk(CX, FLOOR - 96, 10, fire);
+        run(&mut sim, 20);
+        assert_eq!(strongest(&sim), 0.0, "fire stained the air");
+
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        sim.paint_disk(CX, FLOOR - 96, 10, smoke);
+        run(&mut sim, 20);
+        let tint = sim.read_tint().unwrap();
+        let (wind_w, _) = Grid::DESKTOP.wind();
+        let at = |x: i32, y: i32| tint[(y as u32 / 2 * wind_w + x as u32 / 2) as usize];
+        let middle = at(CX, FLOOR - 110);
+        assert!(
+            middle[3] > 0.5,
+            "the smoke barely stained the air: {middle:?}"
+        );
+        // Premultiplied, so dividing out the strength gives smoke's colour.
+        let grey = middle[0] / middle[3] * 255.0;
+        assert!(
+            (grey - 70.0).abs() < 4.0,
+            "the stain is the wrong colour: {grey}"
+        );
+
+        sim.clear();
+        assert_eq!(strongest(&sim), 0.0, "clearing should wash the stain out");
     }
 
     #[test]

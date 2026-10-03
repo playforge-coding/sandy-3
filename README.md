@@ -33,12 +33,13 @@ Painted from the on-screen picker, or with the number keys:
 | **Soil** | solid, immovable | terrain; a hillside of it holds its shape |
 | **Acid** | liquid, runny | a little thicker than water and heavier, so it sinks to the bottom of a pond; eats through stone and soil; fizzes into steam with water, boils off on lava or fire and quenches the lava as water does |
 | **Fire** | gas, rises | flickers out in about half a second; boils water; heats the air above it |
-| **Steam** | gas, rises | boiled off water or acid by fire or lava; heats the air above it; thins away, or condenses on a ceiling and rains |
+| **Steam** | gas, rises | boiled off water or acid by fire or lava; heats the air above it and mists it white; thins away, or condenses on a ceiling and rains |
 | **Wood** | solid, immovable | a tree trunk; catches from fire or lava, slowly |
 | **Leaves** | solid, immovable | a tree's canopy; catches in a moment |
+| **Smoke** | gas, rises | given off by wood and leaves as they burn, but not by fire alone; rises slower than steam and lasts longer; stains the air it passes through |
 | **Black Sand** | powder, falls and piles | the glassy grit lava shatters into where water quenches it; as heavy as sand |
 
-The last six come from the built-in plugins (see [Plugins](#plugins)), and
+The last seven come from the built-in plugins (see [Plugins](#plugins)), and
 that is the order the picker lists them in after the five above.
 
 Fire and steam are ordinary tiles that rise instead of fall, being lighter
@@ -48,7 +49,9 @@ boiling pool, or a bonfire, stands in its own updraft, which the haze shows
 and which lifts loose sand it passes over. Wood and leaves are the fuel: a
 cell of either next to fire becomes fire, so a flame held to a tree runs up
 through the canopy and works its way down the trunk, and the fire it makes
-burns out as it reaches the open air.
+burns out as it reaches the open air. Some of what burns goes up as smoke
+instead. Smoke stains the air it sits in, and the stain drifts off on the
+wind, so a burning tree hangs in a grey haze and a gust carries it away.
 
 ## Brushes and tools
 
@@ -242,10 +245,11 @@ signing identity to go anywhere, so it is not released here.
 A plugin is one JavaScript file. Drop it on the window and it loads on the
 spot. Leave it in a `plugins` folder in the directory the game is run from
 (on a phone, the app's own folder; see [On a phone](#on-a-phone)) and it
-loads at startup. Ten are built into the binary and always there,
+loads at startup. Eleven are built into the binary and always there,
 from [`src/plugins/`](src/plugins/): `acid.js` adds a material that eats
 through rock, `fire.js` and `steam.js` add the two gases, `wood.js` adds wood
-and leaves and the rules that make them burn, `blacksand.js` adds what lava
+and leaves and the rules that make them burn, `smoke.js` adds what they give
+off as they do, `blacksand.js` adds what lava
 becomes where water quenches it, `disk.js` is the plain brush,
 `spray.js` a brush that sprinkles grains, `fan.js` a tool that blows an
 updraft, `worlds.js` the four landscapes and `caverns.js` the fifth. They
@@ -267,6 +271,7 @@ const acid = sandy.material({
     windborne: false,         // default false
     glow: true,               // default false
     draft: 0,                 // upward push on the air each tick, default 0
+    tint: false,              // stain the air with its colour, default false
 });
 
 // Stone next to acid dissolves, one tick in six.
@@ -522,6 +527,7 @@ src/
 │   ├── fire.js       a gas, and the rules that put it out
 │   ├── steam.js      a gas, and the rules that boil water into it
 │   ├── wood.js       wood and leaves, and the rules that burn them
+│   ├── smoke.js      a gas, and the rules that char fuel into it
 │   ├── blacksand.js  a powder, and the rule that quenches lava into it
 │   ├── disk.js       the plain brush
 │   ├── spray.js      a brush
@@ -645,6 +651,10 @@ surface blows as freely as it did with a wind cell per grid cell. Fire and
 steam feed it: `flow` also adds each material's draft,
 an upward push per cell per tick, so a plume of either is a source of wind,
 and the pressure solve turns that into a column of updraft above it.
+The air also carries a tint, a colour and a strength per wind cell, which
+`flow` carries along exactly as it carries the wind and lets fade. A block
+with a tinting material in it, which is steam or smoke, is pulled towards that
+material's colour every tick.
 
 `movement` then reads the finished field. A block takes the strongest wind at
 any of its four corners, so a grain on the surface of a heap feels the air
@@ -652,7 +662,8 @@ blowing over it rather than the calm inside the pile.
 
 The renderer reads the same field and draws moving air as a dusty haze over the
 sky, stronger the faster it blows, so a gust can be seen curling about even
-where there is nothing for it to move.
+where there is nothing for it to move. Where the air carries a tint, the haze
+is drawn in that colour instead, and shows faintly even in still air.
 
 ### Drawing
 
@@ -719,6 +730,7 @@ room to spare and at double speed too.
        windborne: false,
        glow: false,
        draft: 0,
+       tint: false,
    };
    ```
 
@@ -738,7 +750,9 @@ thousand times as thick, is 8. `glow` flags it for the bloom pass, and
 little of a gust it takes to lift it once it has landed.
 Anything else that moves at all still gets its surface ruffled by a stiff gust.
 `draft` is the upward push a cell gives the air it sits in every tick, in
-hundredths of a cell per tick; it is zero for everything but fire and steam.
+hundredths of a cell per tick; it is zero for everything but fire, steam and
+smoke. `tint` makes the air a cell sits in take on its colour, which the haze
+then shows.
 A density below air's makes a material rise instead of fall, and one that is
 also a liquid licks sideways as it climbs, which is all a gas is here.
 

@@ -27,6 +27,11 @@ struct VsOut {
 // the fluid kernels left it. Only read for empty cells, to show where the air
 // is moving.
 @group(0) @binding(3) var<storage, read> wind: array<vec2<f32>>;
+// The colour the air carries, laid out like the wind: sRGB multiplied by its
+// strength, then the strength. A plume of smoke stains the air it sits in,
+// and the stain rides off on the wind (see `flow` in kernels.rs). Where the
+// air is stained, the haze is drawn in that colour rather than as dust.
+@group(0) @binding(4) var<storage, read> tint: array<vec4<f32>>;
 
 // Words per material in the props table.
 const PROPS_STRIDE: u32 = 8u;
@@ -41,6 +46,9 @@ const FLAG_GLOW: u32 = 16u;
 const HAZE: vec3<f32> = vec3<f32>(244.0, 238.0, 226.0) / 255.0;
 const HAZE_FULL_SPEED: f32 = 4.0;
 const HAZE_MAX: f32 = 0.45;
+// How much of the sky stained air covers at most even when it is still, so a
+// plume of smoke hangs in a veil of its own colour rather than as bare specks.
+const STAIN_MAX: f32 = 0.4;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
@@ -97,14 +105,23 @@ fn fs_scene(in: VsOut) -> @location(0) vec4<f32> {
     );
     var color = srgb_to_linear(vec3<f32>(clamp(shade, vec3<i32>(0), vec3<i32>(255))) / 255.0);
 
-    // Haze the sky where the wind blows. The blend is done in sRGB, where the
-    // haze colour was chosen, and brought into linear light after.
+    // Haze the sky where the wind blows, in the colour the air carries if it
+    // carries one. The blend is done in sRGB, where the haze colour was
+    // chosen, and brought into linear light after.
     if material == 0u {
-        let air = wind[(gy / 2u) * world.z + gx / 2u];
+        let at = (gy / 2u) * world.z + gx / 2u;
+        let air = wind[at];
         let speed = length(air);
-        let haze = smoothstep(0.0, HAZE_FULL_SPEED, speed) * HAZE_MAX;
+        var haze = smoothstep(0.0, HAZE_FULL_SPEED, speed) * HAZE_MAX;
+        let stain = tint[at];
+        var hue = HAZE;
+        if stain.w > 0.001 {
+            let strength = min(stain.w, 1.0);
+            hue = mix(HAZE, stain.rgb / stain.w, strength);
+            haze = max(haze, strength * STAIN_MAX);
+        }
         let sky = vec3<f32>(clamp(shade, vec3<i32>(0), vec3<i32>(255))) / 255.0;
-        color = srgb_to_linear(mix(sky, HAZE, haze));
+        color = srgb_to_linear(mix(sky, hue, haze));
     }
 
     // The alpha channel is not transparency here. Nothing alpha-blends the

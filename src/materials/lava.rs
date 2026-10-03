@@ -31,6 +31,7 @@ pub const INFO: MaterialInfo = MaterialInfo {
     // Molten: flagged for the renderer's bloom pass, which gives it its halo.
     glow: true,
     draft: 0,
+    tint: false,
 };
 
 pub const RULES: &[Rule] = &[Rule {

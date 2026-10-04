@@ -33,12 +33,13 @@ pub const INFO: MaterialInfo = MaterialInfo {
     draft: 0,
     tint: false,
     hidden: false,
+    // Molten basalt, and pinned there: a pool is a source of heat that never
+    // runs down, so the rock around it warms through and anything it touches
+    // is heated for as long as it stays. What it makes when it is quenched
+    // comes away at its temperature and cools from there.
+    temperature: Some(1100),
+    hold: 255,
+    conduct: 96,
 };
 
-pub const RULES: &[Rule] = &[Rule {
-    actor: LAVA,
-    trigger: WATER,
-    product: STONE,
-    look: Look::Ortho,
-    chance: 1,
-}];
+pub const RULES: &[Rule] = &[Rule::contact(LAVA, WATER, STONE, Look::Ortho, 1)];

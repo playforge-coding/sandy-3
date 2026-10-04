@@ -23,4 +23,13 @@ pub const INFO: MaterialInfo = MaterialInfo {
     draft: 0,
     tint: false,
     hidden: false,
+    // The air is at the world's ambient temperature and drifts back to it,
+    // a little every tick, so a flame warms the air around it for a cell or
+    // two and no further, and heat does not pile up in the sky for good. It
+    // is a poor conductor, as air is, so a drop falling through the hot air
+    // over a lava pool lands before it has boiled, and a stone cools in it
+    // slowly.
+    temperature: None,
+    hold: 4,
+    conduct: 16,
 };

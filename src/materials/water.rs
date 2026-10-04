@@ -27,12 +27,11 @@ pub const INFO: MaterialInfo = MaterialInfo {
     draft: 0,
     tint: false,
     hidden: false,
+    // A good conductor, so a pond warms through evenly from whatever is
+    // heating it, and keeps its heat once it has it.
+    temperature: None,
+    hold: 0,
+    conduct: 160,
 };
 
-pub const RULES: &[Rule] = &[Rule {
-    actor: WATER,
-    trigger: LAVA,
-    product: STONE,
-    look: Look::Ortho,
-    chance: 1,
-}];
+pub const RULES: &[Rule] = &[Rule::contact(WATER, LAVA, STONE, Look::Ortho, 1)];

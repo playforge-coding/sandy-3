@@ -94,6 +94,10 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
 
+    /// The scene shader's uniform: the grid's shape, and whether to colour
+    /// the world by temperature.
+    scene_world: wgpu::Buffer,
+
     pipeline_scene: wgpu::RenderPipeline,
     pipeline_blur_h: wgpu::RenderPipeline,
     pipeline_blur_v: wgpu::RenderPipeline,
@@ -354,9 +358,11 @@ impl Renderer {
         let scene = sampler("scene", wgpu::FilterMode::Nearest, wgpu::FilterMode::Linear);
 
         // ---- Uniforms ----
+        // The grid's shape and the wind grid's, which never change, then
+        // what the scene is coloured by, which `set_heat_view` rewrites.
         let scene_world = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scene world"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -364,7 +370,7 @@ impl Renderer {
         queue.write_buffer(
             &scene_world,
             0,
-            bytemuck::cast_slice(&[grid.width, grid.height, wind_w, wind_h]),
+            bytemuck::cast_slice(&[grid.width, grid.height, wind_w, wind_h, 0, 0, 0, 0]),
         );
 
         let blur_uniform = |label: &str, x: f32, y: f32| {
@@ -598,6 +604,7 @@ impl Renderer {
         Renderer {
             device: device.clone(),
             queue: queue.clone(),
+            scene_world,
             pipeline_scene,
             pipeline_blur_h,
             pipeline_blur_v,
@@ -642,6 +649,16 @@ impl Renderer {
             entry,
             format,
         )
+    }
+
+    /// Colour the world by temperature rather than by material from the
+    /// next [`Renderer::draw`] on, or go back to the materials.
+    pub fn set_heat_view(&self, on: bool) {
+        self.queue.write_buffer(
+            &self.scene_world,
+            16,
+            bytemuck::cast_slice(&[u32::from(on), 0, 0, 0]),
+        );
     }
 
     /// The world, lit: draw it straight out of the simulation's buffer, pull

@@ -32,6 +32,8 @@ const acid = sandy.material({
     spread: 207,
     windborne: false,
     glow: true,
+    // Mostly water, so it conducts heat as water does.
+    conduct: 160,
 });
 
 // Rock next to acid dissolves, a little at a time, and the acid that did it

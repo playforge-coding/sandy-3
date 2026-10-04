@@ -24,6 +24,10 @@ sandy.material({
     passable: true,
     liquid: false,
     windborne: true,
+    // Conducts as sand does. It comes away from the quench at the lava's
+    // temperature, so fresh black sand keeps the water round it boiling for
+    // a moment until it has cooled.
+    conduct: 48,
 });
 
 // Replaces the rule in lava.rs and the one in hydrochloric.js, which each

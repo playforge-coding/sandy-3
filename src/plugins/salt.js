@@ -49,12 +49,14 @@ const brine = sandy.material({
     // Barely thicker than water: a notch under its 255 on the log scale.
     spread: 248,
     windborne: false,
+    // Conducts as water does.
+    conduct: 160,
 });
 
 const flame = sandy.material({
     name: "Sodium Flame",
     color: [255, 204, 40],
-    // The rest is fire's, so it moves just as a flame does.
+    // The rest is fire's, so it moves just as a flame does, and is as hot.
     jitter: 90,
     density: 5,
     mobile: true,
@@ -65,6 +67,9 @@ const flame = sandy.material({
     glow: true,
     draft: 30,
     hidden: true,
+    temperature: 800,
+    hold: 255,
+    conduct: 128,
 });
 
 // Water dissolves salt. Each grain takes a few cells of water to dissolve,
@@ -105,6 +110,11 @@ for (const hot of ["Lava", "Fire", flame]) {
     sandy.rule({ actor: brine, trigger: hot, product: salt, look: "ortho", chance: 3 });
     sandy.rule({ actor: brine, trigger: hot, product: "Steam", look: "around", chance: 1 });
 }
+// And it boils the same way from heat alone, at a hundred degrees. The two
+// rules look different ways only so that they are two rules rather than one
+// replacing the other; a rule with no trigger does not look at all.
+sandy.rule({ actor: brine, above: 100, product: salt, look: "ortho", chance: 3 });
+sandy.rule({ actor: brine, above: 100, product: "Steam", look: "around", chance: 1 });
 sandy.rule({ actor: "Lava", trigger: brine, product: "Black Sand", look: "ortho", chance: 1 });
 sandy.rule({ actor: "Fire", trigger: brine, product: "Empty", look: "around", chance: 1 });
 sandy.rule({ actor: brine, trigger: "Sulfuric Acid", product: "Steam", look: "ortho", chance: 20 });

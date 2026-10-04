@@ -67,17 +67,34 @@
 //! tables the host uploads from [`crate::materials`]:
 //!
 //! - **props**, [`PROPS_STRIDE`] words per material: density, flags, packed
-//!   colour, spread, draft, and where the material's rules start in the rules
-//!   table and how many there are. [`movement`] reads it to decide what sinks
-//!   through what, [`flow`] reads the draft to let a hot material push the air
-//!   up, and [`react`] reads it to find the rules.
+//!   colour, spread, draft, where the material's rules start in the rules
+//!   table and how many there are, and its heat: the temperature it rests
+//!   at, how hard it holds to that, and how well it conducts. [`movement`]
+//!   reads it to decide what sinks through what, [`flow`] reads the draft to
+//!   let a hot material push the air up, and [`react`] reads it to find the
+//!   rules and to pass heat about.
 //! - **rules**, [`RULE_STRIDE`] words per rule: actor, trigger, product, look,
-//!   chance, grouped by actor so that one material's rules are one run of
-//!   rows. [`react`] walks its material's run and no other, so a cell of a
-//!   material with no rules, which is most of the world, is done after one
-//!   read.
+//!   chance, and the temperatures between which it fires, grouped by actor so
+//!   that one material's rules are one run of rows. [`react`] walks its
+//!   material's run and no other, so a cell of a material with no rules,
+//!   which is most of the world, is done after one read.
 //!
 //! So a new material is a new row in each table, and neither kernel changes.
+//!
+//! # Heat
+//!
+//! Every cell has a temperature, kept in its own word above the material,
+//! the grain and the heading (see [`TEMP_SHIFT`]), so it travels with the
+//! cell when [`movement`] swaps it about: a hot grain stays hot as it falls.
+//! [`react`] is where the heat moves. Each tick a cell trades some heat with
+//! each of its four neighbours, at a rate set by the worse conductor of the
+//! two, and then pulls back towards its material's own temperature by as much
+//! as that material holds to it. Both sides of a pair work the trade out the
+//! same way from the same snapshot, so what one gains the other loses and
+//! heat is conserved, except where a material holds to a temperature of its
+//! own: lava and fire make heat and the air loses it. A rule can then ask
+//! for a temperature as well as a neighbour, or instead of one, which is how
+//! water boils over lava and a crystal melts.
 
 use unipute::kernel;
 
@@ -101,6 +118,49 @@ pub const FLAG_WINDBORNE: u32 = 8;
 pub const FLAG_GLOW: u32 = 16;
 /// The air a tinting material sits in takes on its colour; see [`flow`].
 pub const FLAG_TINT: u32 = 32;
+
+/// Where a cell's temperature sits in its word: above the material in the
+/// low byte, the grain in the next, and the heading in bit sixteen. It is
+/// [`TEMP_BITS`] bits of kelvin, so the kernels never see a negative number,
+/// and the three bits above it are spare.
+pub const TEMP_SHIFT: u32 = 17;
+pub const TEMP_BITS: u32 = 12;
+/// The hottest a cell can be, in kelvin, and the mask for the bits that hold it.
+pub const TEMP_MAX: u32 = (1 << TEMP_BITS) - 1;
+
+/// The resting temperature a props row gives a material with none of its own,
+/// which [`react`] reads as the world's ambient temperature.
+pub const AMBIENT_TEMP: u32 = TEMP_MAX;
+/// The trigger in a rule row that needs no neighbour, which is one more than
+/// any material id.
+pub const NO_TRIGGER: u32 = 256;
+
+/// The kelvin a cell word holds for a temperature in degrees Celsius. The
+/// offset is a whole 273 rather than 273.15, so a cell painted at 20 reads
+/// back as 20 and not as 19.85.
+pub fn kelvin(celsius: f32) -> u32 {
+    ((celsius.round() + 273.0).max(0.0) as u32).min(TEMP_MAX)
+}
+
+/// The degrees Celsius of a temperature in the kelvin a cell word holds.
+pub fn celsius(kelvin: u32) -> f32 {
+    kelvin as f32 - 273.0
+}
+
+/// A cell word's temperature, in the kelvin it holds.
+pub fn cell_kelvin(word: u32) -> u32 {
+    (word >> TEMP_SHIFT) & TEMP_MAX
+}
+
+/// Word 7 of a material's props row: its resting temperature in the low
+/// twelve bits, or [`AMBIENT_TEMP`] for the air's, its hold in the byte
+/// above, and how well it conducts in the byte above that.
+pub fn thermal_word(info: &MaterialInfo) -> u32 {
+    let rest = info
+        .temperature
+        .map_or(AMBIENT_TEMP, |c| kelvin(c as f32).min(TEMP_MAX - 1));
+    rest | (info.hold as u32) << 12 | (info.conduct as u32) << 20
+}
 
 /// How many [`movement`] passes make up one tick. Each pass moves a cell at most
 /// one place, so this is roughly how many cells a grain falls per tick. An odd
@@ -228,6 +288,7 @@ fn props_row(info: &MaterialInfo, start: u32, count: u32) -> [u32; PROPS_STRIDE]
     row[4] = info.draft as u32;
     row[5] = start;
     row[6] = count;
+    row[7] = thermal_word(info);
     row
 }
 
@@ -252,13 +313,21 @@ pub fn rules_table(registry: &Registry) -> Vec<u32> {
     words
 }
 
+/// A rule's row: who, what sets it off, what it makes, how it looks, how
+/// often, and the coldest and hottest the cell can be for it to fire, in
+/// kelvin and both included. `above` and `below` are strict, so the range
+/// starts one past the one and ends one short of the other.
 fn rule_row(rule: &Rule) -> [u32; RULE_STRIDE] {
     let mut row = [0u32; RULE_STRIDE];
     row[0] = rule.actor as u32;
-    row[1] = rule.trigger as u32;
+    row[1] = rule.trigger.map_or(NO_TRIGGER, u32::from);
     row[2] = rule.product as u32;
     row[3] = rule.look as u32;
     row[4] = rule.chance.max(1);
+    row[5] = rule.above.map_or(0, |c| kelvin(c as f32) + 1);
+    row[6] = rule
+        .below
+        .map_or(TEMP_MAX, |c| kelvin(c as f32).saturating_sub(1));
     row
 }
 
@@ -300,7 +369,23 @@ pub fn hash(seed: u32) -> u32 {
 /// the rules for what it is. Most of the world is air, sand and stone, which
 /// have none, and those cells are done after one read of their props row.
 ///
-/// `world` is the width, the height, the tick counter, and a spare.
+/// Before the rules, the heat. Every cell trades heat with its four
+/// neighbours: each pair moves a share of the difference between them, the
+/// share being the lower of their two conductivities out of 256, and a
+/// quarter of that for each of the four. Both cells of a pair work that out
+/// from the same snapshot, so the trade balances and heat is conserved. The
+/// cell then pulls towards its material's resting temperature by its hold,
+/// out of 256; a hold of 255 pins it there, which is what makes lava a
+/// source. The arithmetic is in whole kelvin, with the rounding dithered by
+/// the hash, since a difference of one degree would otherwise never close.
+/// A rule is then tested against the temperature the cell has just arrived
+/// at, and a rule with no trigger needs no neighbour at all. What a rule
+/// makes keeps the cell's temperature, unless the material made has one of
+/// its own, which it starts at.
+///
+/// `world` is the width, the height, the tick counter, and the ambient
+/// temperature in kelvin, which is what a material with no temperature of
+/// its own rests at.
 #[kernel(workgroup_size(16, 16))]
 pub fn react(src: &[u32], dst: &mut [u32], rules: &[u32], props: &[u32], world: &Vec4<u32>) {
     /// A cheap integer hash. Two cells that differ anywhere, including in the
@@ -318,6 +403,7 @@ pub fn react(src: &[u32], dst: &mut [u32], rules: &[u32], props: &[u32], world: 
     let width = world.x;
     let height = world.y;
     let frame = world.z;
+    let ambient = world.w as i32;
 
     let x = global_id().x;
     let y = global_id().y;
@@ -331,56 +417,137 @@ pub fn react(src: &[u32], dst: &mut [u32], rules: &[u32], props: &[u32], world: 
     let index = y * width + x;
     let cell = src[index];
     let material = cell & 255u32;
-    // Nothing happening is the common case, so say so up front and only
-    // overwrite it if a rule fires.
-    dst[index] = cell;
+    let row = material * 8u32;
 
-    let start = props[material * 8u32 + 5u32];
-    let end = start + props[material * 8u32 + 6u32];
+    // The heat. Word 7 of the props row is the resting temperature in the
+    // low twelve bits, 4095 standing for the air's, the hold in the byte
+    // above, and the conductivity in the byte above that; the temperature
+    // itself is the twelve bits of the cell word from bit seventeen.
+    let thermal = props[row + 7u32];
+    let conduct = (thermal >> 20u32) & 255u32;
+    let hold = ((thermal >> 12u32) & 255u32) as i32;
+    let mut rest = (thermal & 4095u32) as i32;
+    if rest == 4095 {
+        rest = ambient;
+    }
+    let temp = ((cell >> 17u32) & 4095u32) as i32;
+
+    // What the four neighbours push into this cell, each weighted by the
+    // lower conductivity of the pair, in 256ths of a degree a neighbour.
+    let mut flux = 0;
+    if x > 0u32 {
+        let other = src[index - 1u32];
+        let rate = min(
+            conduct,
+            (props[(other & 255u32) * 8u32 + 7u32] >> 20u32) & 255u32,
+        );
+        flux += rate as i32 * (((other >> 17u32) & 4095u32) as i32 - temp);
+    }
+    if x + 1u32 < width {
+        let other = src[index + 1u32];
+        let rate = min(
+            conduct,
+            (props[(other & 255u32) * 8u32 + 7u32] >> 20u32) & 255u32,
+        );
+        flux += rate as i32 * (((other >> 17u32) & 4095u32) as i32 - temp);
+    }
+    if y > 0u32 {
+        let other = src[index - width];
+        let rate = min(
+            conduct,
+            (props[(other & 255u32) * 8u32 + 7u32] >> 20u32) & 255u32,
+        );
+        flux += rate as i32 * (((other >> 17u32) & 4095u32) as i32 - temp);
+    }
+    if y + 1u32 < height {
+        let other = src[index + width];
+        let rate = min(
+            conduct,
+            (props[(other & 255u32) * 8u32 + 7u32] >> 20u32) & 255u32,
+        );
+        flux += rate as i32 * (((other >> 17u32) & 4095u32) as i32 - temp);
+    }
+
+    // A quarter of each neighbour's 256ths is a 1024th. The dither is a
+    // fresh roll each tick, so the rounding is fair over time and a
+    // difference of a degree still closes.
+    let dice = hash(index * 2246822519u32 + frame * 668265263u32);
+    let mut now = temp + ((flux + (dice & 1023u32) as i32) >> 10u32);
+    if hold == 255 {
+        now = rest;
+    } else {
+        now = now + ((hold * (rest - now) + ((dice >> 10u32) & 255u32) as i32) >> 8u32);
+    }
+    if now < 0 {
+        now = 0;
+    }
+    if now > 4095 {
+        now = 4095;
+    }
+    let heat = (now as u32) << 17u32;
+    // Nothing happening is the common case, so say so up front, with the new
+    // temperature over the material, grain and heading the cell had, and
+    // only overwrite it if a rule fires.
+    dst[index] = (cell & 131071u32) | heat;
+
+    let start = props[row + 5u32];
+    let end = start + props[row + 6u32];
     let mut rule = start;
     while rule < end {
-        let row = rule * 8u32;
-        // Roll the dice before looking around. A rule that has lost its roll
-        // cannot fire whatever the neighbours say, so this skips the reads.
-        let chance = rules[row + 4u32];
+        let entry = rule * 8u32;
+        // Roll the dice, then check the temperature, before looking around.
+        // A rule that has lost its roll or is out of its range cannot fire
+        // whatever the neighbours say, so this skips the reads.
+        let chance = rules[entry + 4u32];
         let roll = hash(index * 2654435761u32 + frame * 374761393u32 + rule);
+        let mut live = 0u32;
         if roll % chance == 0u32 {
-            let trigger = rules[row + 1u32];
-            let look = rules[row + 3u32];
+            if now >= rules[entry + 5u32] as i32 && now <= rules[entry + 6u32] as i32 {
+                live = 1u32;
+            }
+        }
+        if live == 1u32 {
+            let trigger = rules[entry + 1u32];
+            let look = rules[entry + 3u32];
             let mut found = 0u32;
 
-            for oy in 0..3u32 {
-                for ox in 0..3u32 {
-                    // A cell is not its own neighbour.
-                    if ox == 1u32 && oy == 1u32 {
-                        continue;
-                    }
-                    // Does this offset count, for the way this rule looks?
-                    let mut counts = 0u32;
-                    if look == 1u32 {
-                        // Around: all eight.
-                        counts = 1u32;
-                    }
-                    if look == 0u32 && (ox == 1u32 || oy == 1u32) {
-                        // Ortho: shares a row or a column with us.
-                        counts = 1u32;
-                    }
-                    if look == 2u32 && ox == 1u32 && oy == 0u32 {
-                        // Above.
-                        counts = 1u32;
-                    }
-                    if look == 3u32 && ox == 1u32 && oy == 2u32 {
-                        // Below.
-                        counts = 1u32;
-                    }
+            if trigger == 256u32 {
+                // A rule with no trigger fires on the temperature alone.
+                found = 1u32;
+            } else {
+                for oy in 0..3u32 {
+                    for ox in 0..3u32 {
+                        // A cell is not its own neighbour.
+                        if ox == 1u32 && oy == 1u32 {
+                            continue;
+                        }
+                        // Does this offset count, for the way this rule looks?
+                        let mut counts = 0u32;
+                        if look == 1u32 {
+                            // Around: all eight.
+                            counts = 1u32;
+                        }
+                        if look == 0u32 && (ox == 1u32 || oy == 1u32) {
+                            // Ortho: shares a row or a column with us.
+                            counts = 1u32;
+                        }
+                        if look == 2u32 && ox == 1u32 && oy == 0u32 {
+                            // Above.
+                            counts = 1u32;
+                        }
+                        if look == 3u32 && ox == 1u32 && oy == 2u32 {
+                            // Below.
+                            counts = 1u32;
+                        }
 
-                    if counts == 1u32 {
-                        let nx = x as i32 + ox as i32 - 1;
-                        let ny = y as i32 + oy as i32 - 1;
-                        if nx >= 0 && ny >= 0 && nx < width as i32 && ny < height as i32 {
-                            let neighbour = src[ny as u32 * width + nx as u32];
-                            if (neighbour & 255u32) == trigger {
-                                found = 1u32;
+                        if counts == 1u32 {
+                            let nx = x as i32 + ox as i32 - 1;
+                            let ny = y as i32 + oy as i32 - 1;
+                            if nx >= 0 && ny >= 0 && nx < width as i32 && ny < height as i32 {
+                                let neighbour = src[ny as u32 * width + nx as u32];
+                                if (neighbour & 255u32) == trigger {
+                                    found = 1u32;
+                                }
                             }
                         }
                     }
@@ -389,9 +556,18 @@ pub fn react(src: &[u32], dst: &mut [u32], rules: &[u32], props: &[u32], world: 
 
             if found == 1u32 {
                 // The grain is rolled afresh; the heading, bit sixteen, is
-                // the cell's own and carries over.
+                // the cell's own and carries over. So is the temperature,
+                // unless the product has one of its own, which it starts
+                // at: steam comes off at the boil whatever made it, and a
+                // flame is lit at a flame's heat.
+                let product = rules[entry + 2u32];
+                let born = props[product * 8u32 + 7u32] & 4095u32;
+                let mut warmth = heat;
+                if born != 4095u32 {
+                    warmth = born << 17u32;
+                }
                 let variant = hash(index + frame * 747796405u32) & 255u32;
-                dst[index] = rules[row + 2u32] | (variant << 8u32) | (cell & 65536u32);
+                dst[index] = product | (variant << 8u32) | (cell & 65536u32) | warmth;
                 return;
             }
         }
@@ -1212,9 +1388,10 @@ pub fn movement(
 ///
 /// Painting material zero, which is air, is how the eraser works.
 ///
-/// `world` is the width, the height and a seed that changes every stroke, so two
-/// strokes in the same place do not come out with the same grain. `brush` is the
-/// centre, the radius and the material.
+/// `world` is the width, the height, a seed that changes every stroke, so two
+/// strokes in the same place do not come out with the same grain, and the
+/// temperature to paint at, in kelvin: the material's own if it has one,
+/// otherwise the air's. `brush` is the centre, the radius and the material.
 #[kernel(workgroup_size(8, 8))]
 pub fn paint(cells: &mut [u32], world: &Vec4<u32>, brush: &Vec4<i32>) {
     /// A cheap integer hash, the same one the simulation kernels use.
@@ -1250,9 +1427,52 @@ pub fn paint(cells: &mut [u32], world: &Vec4<u32>, brush: &Vec4<i32>) {
     // Frozen at the moment it is painted, so a grain keeps its shade as it moves
     // rather than shimmering.
     // A grain in the second byte, and a heading for a liquid in the bit above
-    // it, so a painted pool sets off both ways rather than all one.
+    // it, so a painted pool sets off both ways rather than all one, and the
+    // temperature above that.
     let grain = hash(seed + index * 2654435761u32) & 511u32;
-    cells[index] = brush.w as u32 | (grain << 8u32);
+    cells[index] = brush.w as u32 | (grain << 8u32) | (world.w << 17u32);
+}
+
+/// Warm or cool a filled circle of the grid: the heat tool.
+///
+/// `brush` is the centre, the radius, and how much to add in kelvin, which
+/// is negative to cool. It is strongest at the centre and fades to nothing at
+/// the rim, like a gust, so a torch held still warms a soft spot rather than
+/// a hard-edged disc. Every cell in the circle is touched, the air included,
+/// and the result is held between nothing and the hottest a cell can be.
+/// Only the temperature changes: the material, grain and heading stay.
+///
+/// `world` is the width and the height.
+#[kernel(workgroup_size(8, 8))]
+pub fn heat(cells: &mut [u32], world: &Vec4<u32>, brush: &Vec4<i32>) {
+    let width = world.x;
+    let height = world.y;
+    let radius = brush.z;
+
+    let dx = global_id().x as i32 - radius;
+    let dy = global_id().y as i32 - radius;
+    let distance = dx * dx + dy * dy;
+    if distance > radius * radius {
+        return;
+    }
+    let x = brush.x + dx;
+    let y = brush.y + dy;
+    if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+        return;
+    }
+
+    let index = y as u32 * width + x as u32;
+    let cell = cells[index];
+    let span = radius * radius + 1;
+    let push = brush.w * (span - distance) / span;
+    let mut now = ((cell >> 17u32) & 4095u32) as i32 + push;
+    if now < 0 {
+        now = 0;
+    }
+    if now > 4095 {
+        now = 4095;
+    }
+    cells[index] = (cell & 131071u32) | ((now as u32) << 17u32);
 }
 
 /// Blow a gust into a filled circle of the wind field: the wind tool.

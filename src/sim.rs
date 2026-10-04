@@ -16,7 +16,7 @@ use unipute::{Access, WgslKernel};
 use wgpu::util::DeviceExt;
 
 use crate::kernels::{self, MOVE_PASSES, PRESSURE_SWEEPS};
-use crate::materials::{MaterialId, Registry};
+use crate::materials::{AMBIENT, MaterialId, Registry};
 
 /// The simulation resolution a desktop runs at, in cells. The renderer
 /// stretches the grid to fill the window, so these are logical sand grains
@@ -96,6 +96,16 @@ const UNIFORM_SIZE: u64 = 16;
 const STORAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_DST)
     .union(wgpu::BufferUsages::COPY_SRC);
+
+/// Word 7 of every material's props row, in id order: what each rests at and
+/// how it holds and conducts heat. See [`kernels::thermal_word`].
+fn thermal_table(registry: &Registry) -> Vec<u32> {
+    registry
+        .materials()
+        .iter()
+        .map(kernels::thermal_word)
+        .collect()
+}
 
 /// A storage buffer holding one of the tables the kernels read.
 fn table(device: &wgpu::Device, label: &str, words: &[u32]) -> wgpu::Buffer {
@@ -263,6 +273,7 @@ pub struct Simulation {
     paint_brush: wgpu::Buffer,
     gust_brush: wgpu::Buffer,
     gust_push: wgpu::Buffer,
+    heat_brush: wgpu::Buffer,
 
     swirl: Stage,
     flow: Stage,
@@ -272,6 +283,7 @@ pub struct Simulation {
     movement: Stage,
     paint: Stage,
     gust: Stage,
+    heat: Stage,
 
     swirl_bind: wgpu::BindGroup,
     flow_bind: wgpu::BindGroup,
@@ -285,12 +297,21 @@ pub struct Simulation {
     move_bind: Vec<wgpu::BindGroup>,
     paint_bind: wgpu::BindGroup,
     gust_bind: wgpu::BindGroup,
+    heat_bind: wgpu::BindGroup,
 
     /// Ticks elapsed. Feeds the kernels' randomness and the prevailing breeze,
     /// so it has to change every tick but never has to mean anything else.
     frame: u32,
     /// Host-side randomness, used only to give each brush stroke a fresh grain.
     seed: u32,
+    /// The world's ambient temperature, in the kelvin a cell holds: what the
+    /// air pulls back to, and what anything with no temperature of its own is
+    /// painted at.
+    ambient: u32,
+    /// Word 7 of every material's props row, kept here so a fill or a load
+    /// can give each cell its material's own temperature without reading the
+    /// table back. See [`kernels::thermal_word`].
+    thermal: Vec<u32>,
 }
 
 impl Simulation {
@@ -365,6 +386,11 @@ impl Simulation {
         let weather = uniform("weather");
         let gust_brush = uniform("gust brush");
         let gust_push = uniform("gust push");
+        // The heat tool's copy of the world's shape, written once and held
+        // only by its bind group, like the wind tools' `shape`.
+        let heat_world = uniform("heat world");
+        let heat_brush = uniform("heat brush");
+        queue.write_buffer(&heat_world, 0, bytemuck::cast_slice(&[width, height, 0, 0]));
 
         // The shapes never change, so the kernels that need nothing else share
         // one copy of them, written once here: the wind grid's, then the
@@ -405,6 +431,7 @@ impl Simulation {
         let movement = Stage::new::<kernels::movement>(device);
         let paint = Stage::new::<kernels::paint>(device);
         let gust = Stage::new::<kernels::gust>(device);
+        let heat = Stage::new::<kernels::heat>(device);
 
         // The wind goes out through `wind_scratch` in the swirl and comes back
         // into `wind` in the flow, and the solve and the projection then work
@@ -447,8 +474,9 @@ impl Simulation {
             .collect();
         let paint_bind = paint.bind(device, &[&cells, &paint_world, &paint_brush]);
         let gust_bind = gust.bind(device, &[&wind, &shape, &gust_brush, &gust_push, &weather]);
+        let heat_bind = heat.bind(device, &[&cells, &heat_world, &heat_brush]);
 
-        Simulation {
+        let sim = Simulation {
             device: device.clone(),
             queue: queue.clone(),
             width,
@@ -470,6 +498,7 @@ impl Simulation {
             paint_brush,
             gust_brush,
             gust_push,
+            heat_brush,
             swirl,
             flow,
             pressure_step,
@@ -478,6 +507,7 @@ impl Simulation {
             movement,
             paint,
             gust,
+            heat,
             swirl_bind,
             flow_bind,
             pressure_bind,
@@ -486,9 +516,56 @@ impl Simulation {
             move_bind,
             paint_bind,
             gust_bind,
+            heat_bind,
             frame: 0,
             seed: 0x9e37_79b9,
+            ambient: kernels::kelvin(AMBIENT),
+            thermal: thermal_table(registry),
+        };
+        // A zeroed grid would be air at absolute zero, which the air would
+        // take a few seconds to warm; a fresh world is air at the ambient
+        // temperature instead.
+        sim.fill_air();
+        sim
+    }
+
+    /// Put still air at the ambient temperature in every cell. One write of
+    /// the whole grid, which is what a load does anyway.
+    fn fill_air(&self) {
+        let words = vec![self.air_word(); (self.width * self.height) as usize];
+        self.queue
+            .write_buffer(&self.cells, 0, bytemuck::cast_slice(&words));
+    }
+
+    /// An empty cell at the ambient temperature.
+    fn air_word(&self) -> u32 {
+        self.ambient << kernels::TEMP_SHIFT
+    }
+
+    /// The temperature a freshly painted cell of `material` is at, in kelvin:
+    /// the material's own if it has one, otherwise the air's.
+    fn painted_kelvin(&self, material: MaterialId) -> u32 {
+        let rest = self
+            .thermal
+            .get(material as usize)
+            .map_or(kernels::AMBIENT_TEMP, |word| word & kernels::TEMP_MAX);
+        if rest == kernels::AMBIENT_TEMP {
+            self.ambient
+        } else {
+            rest
         }
+    }
+
+    /// The world's ambient temperature, in degrees Celsius.
+    pub fn ambient(&self) -> f32 {
+        kernels::celsius(self.ambient)
+    }
+
+    /// Set the ambient temperature, in degrees Celsius. The air drifts to it
+    /// over a few seconds; what is painted or loaded from now on starts
+    /// there.
+    pub fn set_ambient(&mut self, celsius: f32) {
+        self.ambient = kernels::kelvin(celsius);
     }
 
     /// The world buffer, for the renderer to read.
@@ -537,11 +614,12 @@ impl Simulation {
     }
 
     /// The word a cell holds for `material` at `index`: the id in the low
-    /// byte, a grain above it, and above that the way a liquid is heading,
-    /// all from `seed`, the way [`kernels::paint`] makes one.
-    fn cell_word(seed: u32, index: u32, material: MaterialId) -> u32 {
+    /// byte, a grain above it, above that the way a liquid is heading, both
+    /// from `seed`, and above that the temperature, the way
+    /// [`kernels::paint`] makes one.
+    fn cell_word(seed: u32, index: u32, material: MaterialId, kelvin: u32) -> u32 {
         let grain = kernels::hash(seed.wrapping_add(index.wrapping_mul(2_654_435_761))) & 511;
-        material as u32 | (grain << 8)
+        material as u32 | (grain << 8) | (kelvin << kernels::TEMP_SHIFT)
     }
 
     /// Fill a rectangle, both corners included and in either order, with
@@ -555,10 +633,11 @@ impl Simulation {
             return;
         }
         let seed = self.next_seed();
+        let kelvin = self.painted_kelvin(material);
         for y in y0..=y1 {
             let start = y as u32 * self.width + x0 as u32;
             let words: Vec<u32> = (0..=(x1 - x0) as u32)
-                .map(|dx| Self::cell_word(seed, start + dx, material))
+                .map(|dx| Self::cell_word(seed, start + dx, material, kelvin))
                 .collect();
             self.queue
                 .write_buffer(&self.cells, start as u64 * 4, bytemuck::cast_slice(&words));
@@ -657,6 +736,7 @@ impl Simulation {
             0,
             bytemuck::cast_slice(&kernels::props_table(registry)),
         );
+        self.thermal = thermal_table(registry);
         let rules = table(
             &self.device,
             "reaction rules",
@@ -691,7 +771,7 @@ impl Simulation {
         self.queue.write_buffer(
             &self.react_world,
             0,
-            bytemuck::cast_slice(&[self.width, self.height, self.frame, 0]),
+            bytemuck::cast_slice(&[self.width, self.height, self.frame, self.ambient]),
         );
         for (i, buffer) in self.move_world.iter().enumerate() {
             self.queue.write_buffer(
@@ -745,10 +825,11 @@ impl Simulation {
     pub fn paint_disk(&mut self, cx: i32, cy: i32, radius: i32, material: MaterialId) {
         let radius = radius.max(0);
         let seed = self.next_seed();
+        let kelvin = self.painted_kelvin(material);
         self.queue.write_buffer(
             &self.paint_world,
             0,
-            bytemuck::cast_slice(&[self.width, self.height, seed, 0]),
+            bytemuck::cast_slice(&[self.width, self.height, seed, kelvin]),
         );
         self.queue.write_buffer(
             &self.paint_brush,
@@ -756,6 +837,24 @@ impl Simulation {
             bytemuck::cast_slice(&[cx, cy, radius, material as i32]),
         );
         self.run_tool("paint", &self.paint, &self.paint_bind, radius);
+    }
+
+    /// Warm or cool a filled circle of the world by `degrees` at its centre,
+    /// fading to nothing at the rim: the heat tool. Negative cools. Every
+    /// cell in the circle is touched, the air included, and nothing goes
+    /// below absolute zero or above the hottest a cell can hold.
+    pub fn heat_disk(&mut self, cx: i32, cy: i32, radius: i32, degrees: f32) {
+        let push = degrees.round() as i32;
+        if push == 0 {
+            return;
+        }
+        let radius = radius.max(0);
+        self.queue.write_buffer(
+            &self.heat_brush,
+            0,
+            bytemuck::cast_slice(&[cx, cy, radius, push]),
+        );
+        self.run_tool("heat", &self.heat, &self.heat_bind, radius);
     }
 
     /// Blow a gust into a filled circle of the wind field: one sweep of the wind
@@ -805,7 +904,8 @@ impl Simulation {
     ///
     /// Each cell is given a grain the way the brush gives one, from a seed
     /// that changes every load, so two loads of the same landscape do not
-    /// look identical down to the speckle.
+    /// look identical down to the speckle, and starts at its material's own
+    /// temperature or the ambient one, as a painted cell does.
     pub fn load(&mut self, cells: &[MaterialId]) {
         assert_eq!(
             cells.len(),
@@ -813,21 +913,37 @@ impl Simulation {
             "a loaded world must be exactly the size of the grid"
         );
         let seed = self.next_seed();
+        let kelvin: Vec<u32> = (0..self.thermal.len())
+            .map(|id| self.painted_kelvin(id as MaterialId))
+            .collect();
         let words: Vec<u32> = cells
             .iter()
             .enumerate()
-            .map(|(index, &material)| Self::cell_word(seed, index as u32, material))
+            .map(|(index, &material)| {
+                let kelvin = kelvin
+                    .get(material as usize)
+                    .copied()
+                    .unwrap_or(self.ambient);
+                Self::cell_word(seed, index as u32, material, kelvin)
+            })
             .collect();
-        // The clear is submitted first, and a queued write lands ahead of the
-        // next submission, so the cells go in after the buffer is zeroed
-        // rather than being wiped by it.
-        self.clear();
+        // The weather is stilled first, and a queued write lands ahead of
+        // the next submission, so the cells go in after the buffers are
+        // zeroed rather than being wiped by it.
+        self.still();
         self.queue
             .write_buffer(&self.cells, 0, bytemuck::cast_slice(&words));
     }
 
-    /// Empty the world and still the weather.
+    /// Empty the world and still the weather. The air is left at the ambient
+    /// temperature.
     pub fn clear(&mut self) {
+        self.still();
+        self.fill_air();
+    }
+
+    /// Still the weather and zero the grid.
+    fn still(&self) {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -889,6 +1005,26 @@ mod tests {
     impl World {
         fn at(&self, x: u32, y: u32) -> MaterialId {
             (self.cells[(y * self.width + x) as usize] & 0xff) as MaterialId
+        }
+
+        /// The temperature at a cell, in degrees Celsius.
+        fn degrees(&self, x: i32, y: i32) -> f32 {
+            let word = self.cells[(y as u32 * self.width + x as u32) as usize];
+            kernels::celsius(kernels::cell_kelvin(word))
+        }
+
+        /// The sum of the temperatures in a rectangle, both corners
+        /// included, in kelvin: how much heat is in it, with every cell
+        /// counted the same.
+        fn heat_in(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> u64 {
+            (y0..=y1)
+                .flat_map(|y| (x0..=x1).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    u64::from(kernels::cell_kelvin(
+                        self.cells[(y as u32 * self.width + x as u32) as usize],
+                    ))
+                })
+                .sum()
         }
 
         fn count(&self, material: MaterialId) -> usize {
@@ -1920,6 +2056,243 @@ mod tests {
             world.count(sulfate) > 0,
             "the lava should have turned some crystal to powder"
         );
+    }
+
+    #[test]
+    fn a_painted_cell_starts_at_the_air_temperature_or_its_own() {
+        let registry = with_plugins();
+        let fire = registry.find("Fire").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        sim.paint_disk(CX, FLOOR - 50, 3, SAND);
+        sim.fill(CX + 20, FLOOR - 50, CX + 25, FLOOR - 45, STONE);
+        sim.paint_disk(CX + 40, FLOOR - 50, 3, LAVA);
+        sim.paint_disk(CX + 60, FLOOR - 50, 3, fire);
+
+        let world = snapshot(&sim);
+        assert_eq!(world.degrees(100, 100), AMBIENT, "the air is at ambient");
+        assert_eq!(world.degrees(CX, FLOOR - 50), AMBIENT, "and so is sand");
+        assert_eq!(world.degrees(CX + 22, FLOOR - 48), AMBIENT, "and stone");
+        assert_eq!(world.degrees(CX + 40, FLOOR - 50), 1100.0, "lava is molten");
+        assert_eq!(world.degrees(CX + 60, FLOOR - 50), 800.0, "fire is hot");
+
+        // A hotter world paints hotter, and clearing leaves the air at it.
+        sim.set_ambient(35.0);
+        sim.paint_disk(CX, FLOOR - 50, 3, SAND);
+        assert_eq!(snapshot(&sim).degrees(CX, FLOOR - 50), 35.0);
+        sim.clear();
+        assert_eq!(snapshot(&sim).degrees(100, 100), 35.0);
+        let whole = vec![SOIL; Grid::DESKTOP.cells()];
+        sim.load(&whole);
+        assert_eq!(snapshot(&sim).degrees(100, 100), 35.0, "and so does a load");
+    }
+
+    #[test]
+    fn heat_spreads_from_lava_into_the_rock_beside_it_and_not_far() {
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        // A slab of stone with a pool of lava set into the top of it.
+        sim.fill(CX - 100, FLOOR - 40, CX + 100, FLOOR, STONE);
+        sim.fill(CX - 10, FLOOR - 40, CX + 10, FLOOR - 30, LAVA);
+        run(&mut sim, 120);
+
+        let world = snapshot(&sim);
+        let beside = world.degrees(CX + 12, FLOOR - 35);
+        let under = world.degrees(CX, FLOOR - 25);
+        let far = world.degrees(CX + 90, FLOOR - 20);
+        assert!(beside > 300.0, "the rock beside the pool is hot: {beside}");
+        assert!(under > 100.0, "and so is the rock under it: {under}");
+        assert!(
+            far < AMBIENT + 1.0,
+            "but the far end of the slab has not felt it: {far}"
+        );
+        assert_eq!(
+            world.degrees(CX, FLOOR - 35),
+            1100.0,
+            "the lava itself has not cooled"
+        );
+        // The air over the pool is warmed, but only for a few cells.
+        let over = world.degrees(CX, FLOOR - 42);
+        let high = world.degrees(CX, FLOOR - 60);
+        assert!(over > 100.0, "the air just over the pool is warm: {over}");
+        assert!(high < AMBIENT + 5.0, "the air well above it is not: {high}");
+    }
+
+    #[test]
+    fn heat_is_kept_when_it_only_moves_between_things_that_do_not_make_it() {
+        // A hot spot in a slab of stone spreads out but does not go anywhere:
+        // the sum of the temperatures over the slab stays the same, which is
+        // what the dithered rounding has to get right on average. The slab
+        // is wide enough that nothing reaches its edges in the time.
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let (x0, y0, x1, y1) = (CX - 120, FLOOR - 120, CX + 120, FLOOR);
+        sim.fill(x0, y0, x1, y1, STONE);
+        sim.heat_disk(CX, FLOOR - 60, 12, 900.0);
+        let before = snapshot(&sim);
+        let centre = before.degrees(CX, FLOOR - 60);
+        assert!(
+            (centre - (AMBIENT + 900.0)).abs() < 1.0,
+            "the tool adds its full push at the centre: {centre}"
+        );
+        let inner = (x0 + 20, y0 + 20, x1 - 20, y1 - 20);
+        let was = before.heat_in(inner.0, inner.1, inner.2, inner.3);
+
+        run(&mut sim, 60);
+        let after = snapshot(&sim);
+        let is = after.heat_in(inner.0, inner.1, inner.2, inner.3);
+        // The middle of a spot this wide only starts to cool once the edge
+        // has gone, so it has lost a little, not a lot.
+        let spot = after.degrees(CX, FLOOR - 60);
+        assert!(spot < centre - 30.0, "the spot has cooled: {spot}");
+        // The rim of the spot got almost nothing from the tool, which fades
+        // to nothing at its edge, and has since been warmed from inside.
+        let rim = before.degrees(CX + 12, FLOOR - 60);
+        let ring = after.degrees(CX + 12, FLOOR - 60);
+        assert!(
+            ring > rim + 30.0,
+            "and the rock at the rim has warmed: {rim} then {ring}"
+        );
+        let drift = (is as f64 - was as f64).abs() / was as f64;
+        assert!(
+            drift < 0.0005,
+            "the heat in the slab should be what it was: {was} then {is}"
+        );
+    }
+
+    #[test]
+    fn warmed_rock_cools_back_to_the_air_in_time() {
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        sim.paint_disk(CX, FLOOR - 60, 6, STONE);
+        sim.heat_disk(CX, FLOOR - 60, 6, 500.0);
+        run(&mut sim, 1200);
+        let left = snapshot(&sim).degrees(CX, FLOOR - 60);
+        assert!(
+            left < AMBIENT + 15.0,
+            "a small hot stone in the open air cools off: {left}"
+        );
+    }
+
+    #[test]
+    fn water_boils_from_heat_alone() {
+        let registry = with_plugins();
+        let steam = registry.find("Steam").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        basin(&mut sim, 40, 20, WATER);
+        run(&mut sim, 20);
+        assert_eq!(snapshot(&sim).count(steam), 0, "nothing boils on its own");
+
+        sim.heat_disk(CX, FLOOR - 16, 10, 200.0);
+        run(&mut sim, 5);
+        let world = snapshot(&sim);
+        assert!(world.count(steam) > 20, "the heated water has boiled off");
+    }
+
+    #[test]
+    fn chilled_steam_condenses_and_a_hot_stone_is_quenched_by_cold() {
+        let registry = with_plugins();
+        let steam = registry.find("Steam").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        // A cloud of steam in the open, well away from any ceiling it could
+        // condense on, holds itself at the boil and stays steam.
+        sim.paint_disk(CX, FLOOR - 200, 12, steam);
+        run(&mut sim, 10);
+        let before = snapshot(&sim);
+        assert_eq!(before.count(WATER), 0, "steam does not rain on its own");
+        let cloud = before.count(steam);
+        assert!(cloud > 300, "and the cloud is still there: {cloud}");
+
+        // Cooled hard, as the frost cools it, it rains out at once.
+        let [x, y] = {
+            let (mut sx, mut sy, mut n) = (0i64, 0i64, 0i64);
+            for yy in 0..GRID_H {
+                for xx in 0..GRID_W {
+                    if before.at(xx, yy) == steam {
+                        sx += i64::from(xx);
+                        sy += i64::from(yy);
+                        n += 1;
+                    }
+                }
+            }
+            [(sx / n) as i32, (sy / n) as i32]
+        };
+        sim.heat_disk(x, y, 20, -120.0);
+        run(&mut sim, 2);
+        let after = snapshot(&sim);
+        assert!(after.count(WATER) > 50, "the chilled steam has condensed");
+
+        // A hot stone cools under the same tool without any water.
+        sim.paint_disk(CX + 300, FLOOR - 60, 5, STONE);
+        sim.heat_disk(CX + 300, FLOOR - 60, 5, 500.0);
+        sim.heat_disk(CX + 300, FLOOR - 60, 5, -500.0);
+        let stone = snapshot(&sim).degrees(CX + 300, FLOOR - 60);
+        assert!(
+            (stone - AMBIENT).abs() < 1.0,
+            "what the torch gave, the frost took back: {stone}"
+        );
+        // And nothing goes below absolute zero, however hard it is chilled.
+        sim.heat_disk(CX + 300, FLOOR - 60, 5, -5000.0);
+        let floor_of_cold = snapshot(&sim).degrees(CX + 300, FLOOR - 60);
+        assert_eq!(floor_of_cold, -273.0);
+    }
+
+    #[test]
+    fn wood_catches_from_heat_alone_and_a_crystal_melts() {
+        let registry = with_plugins();
+        let wood = registry.find("Wood").unwrap();
+        let fire = registry.find("Fire").unwrap();
+        let crystal = registry.find("Glauber's Salt").unwrap();
+        let sulfate = registry.find("Sodium Sulfate").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        sim.fill(CX - 10, FLOOR - 40, CX + 10, FLOOR - 6, wood);
+        sim.fill(CX + 200, FLOOR - 26, CX + 220, FLOOR - 6, crystal);
+        run(&mut sim, 100);
+        let calm = snapshot(&sim);
+        assert_eq!(
+            calm.count(fire),
+            0,
+            "wood does not catch at room temperature"
+        );
+        assert_eq!(calm.count(sulfate), 0, "nor does the crystal come apart");
+
+        // Well past wood's kindling point at the centre of the torch.
+        sim.heat_disk(CX, FLOOR - 20, 8, 400.0);
+        // And only a little, a few degrees past where the crystal melts.
+        sim.heat_disk(CX + 210, FLOOR - 16, 8, 30.0);
+        run(&mut sim, 40);
+        let world = snapshot(&sim);
+        assert!(world.count(fire) > 0, "the heated wood has caught");
+        assert!(
+            world.count(sulfate) > 0,
+            "and the warmed crystal has melted"
+        );
+    }
+
+    #[test]
+    fn a_hot_grain_carries_its_heat_as_it_falls() {
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        // One grain, heated, dropped from a height. A lone grain gives its
+        // heat up to the air around it in a second or so, since a cell of
+        // air holds as much heat as a cell of sand here, but a fall of a
+        // few ticks is well short of that, so it lands still hot.
+        sim.paint_disk(CX, FLOOR - 36, 0, SAND);
+        sim.heat_disk(CX, FLOOR - 36, 0, 800.0);
+        run(&mut sim, 16);
+        let world = snapshot(&sim);
+        let landed = world.lowest(SAND).expect("the grain is still there");
+        assert!(landed > (FLOOR - 36) as u32 + 20, "it fell");
+        let x = (0..GRID_W).find(|&x| world.at(x, landed) == SAND).unwrap();
+        let heat = world.degrees(x as i32, landed as i32);
+        assert!(heat > 100.0, "and it is still hot where it landed: {heat}");
     }
 
     #[test]

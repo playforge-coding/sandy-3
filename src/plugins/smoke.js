@@ -32,6 +32,10 @@ const smoke = sandy.material({
     // Stains the air it sits in, so the updraft over a plume, and any gust
     // that carries it off, shows as a smoky haze rather than a dusty one.
     tint: true,
+    // Warm, and cooling as it goes: it comes off the fire hot and settles
+    // towards this, so a plume carries a little heat up with it.
+    temperature: 150,
+    hold: 32,
 });
 
 // Fire climbs, so fuel nearly always feels it from underneath. Fuel with fire

@@ -30,6 +30,8 @@ const charcoal = sandy.material({
     density: 255,
     mobile: false,
     passable: false,
+    // As poor a conductor as the wood it was.
+    conduct: 16,
 });
 
 const soaked = sandy.material({
@@ -40,14 +42,17 @@ const soaked = sandy.material({
     mobile: false,
     passable: false,
     hidden: true,
+    conduct: 16,
 });
 
-// Both kinds catch from fire and lava, at half the rate wood does. These go
-// first so that fire wins over anything else a cell is doing.
+// Both kinds catch from fire and lava, at half the rate wood does, and from
+// heat alone a little above where wood does. These go first so that fire
+// wins over anything else a cell is doing.
 for (const coal of [charcoal, soaked]) {
     for (const hot of ["Fire", "Lava"]) {
         sandy.rule({ actor: coal, trigger: hot, product: "Fire", look: "around", chance: 24 });
     }
+    sandy.rule({ actor: coal, above: 350, product: "Fire", chance: 24 });
 }
 
 // Acid against wood chars it, the outside at once. Wood takes a while to

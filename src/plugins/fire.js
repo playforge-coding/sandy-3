@@ -25,6 +25,12 @@ const fire = sandy.material({
     glow: true,
     // Hot: pushes the air it sits in upwards, in hundredths of a cell a tick.
     draft: 30,
+    // And hot in the other sense: a flame is pinned at eight hundred degrees
+    // for as long as it burns, and passes that on readily, so whatever it
+    // touches heats up fast and the air around it warms for a cell or two.
+    temperature: 800,
+    hold: 255,
+    conduct: 128,
 });
 
 // A flame with air next to it burns out, one tick in thirty, so it lasts

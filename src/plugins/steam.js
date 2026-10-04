@@ -34,12 +34,30 @@ const steam = sandy.material({
     // Stains the air it sits in, so the updraft over a boiling pool shows as
     // a white mist that drifts off on the wind.
     tint: true,
+    // Comes off at a hundred degrees whatever made it, the acids fizzing on
+    // cold rock included, and holds to that: the heat that went into
+    // boiling it is in it still. So a plume stays warm as it climbs, and
+    // cannot quite boil the pool it drifts over.
+    temperature: 100,
+    hold: 48,
+    conduct: 64,
 });
 
-// Water boils on contact with fire, and with lava, which loads before this
-// and had a rule of its own for the pair.
+// Water boils at a hundred degrees, however it got there: over lava, next
+// to a flame, under the torch, or warmed through from a hot rock beside it.
+sandy.rule({ actor: "Water", above: 100, product: steam, chance: 1 });
+
+// It also boils on contact with fire, and with lava, which loads before
+// this and had a rule of its own for the pair. The heat does the same job
+// a tick later, but these keep the quench instant, the way it has always
+// been, and catch the corner a flame only touches diagonally.
 sandy.rule({ actor: "Water", trigger: "Fire", product: steam, look: "around", chance: 1 });
 sandy.rule({ actor: "Water", trigger: "Lava", product: steam, look: "ortho", chance: 1 });
+
+// Hydrochloric acid is mostly water and boils a little above it; sulfuric
+// acid boils at about 337 degrees.
+sandy.rule({ actor: "Hydrochloric Acid", above: 108, product: steam, chance: 1 });
+sandy.rule({ actor: "Sulfuric Acid", above: 337, product: steam, chance: 10 });
 
 // Hydrochloric acid is mostly water, so it boils on lava and fire just the
 // same.
@@ -74,3 +92,8 @@ sandy.rule({ actor: steam, trigger: "Empty", product: "Empty", look: "around", c
 for (const rock of ["Stone", "Soil"]) {
     sandy.rule({ actor: steam, trigger: rock, product: "Water", look: "above", chance: 40 });
 }
+
+// And condenses wherever it is chilled well below the boil, which the air
+// never manages on its own, since the steam holds to a hundred, but the
+// frost does: a plume under it rains out.
+sandy.rule({ actor: steam, below: 60, product: "Water", chance: 1 });

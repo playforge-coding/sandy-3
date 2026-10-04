@@ -147,6 +147,8 @@ sandy.world({
 // Near-flat grassland: dry soil with the odd tree and no water at all.
 sandy.world({
     name: "Plains",
+    // Open country, a little warmer than the forest.
+    ambient: 24,
     generate: landscape({
         base: 0.62,
         amplitude: 0.03,
@@ -161,6 +163,8 @@ sandy.world({
 // A deep, salty sea over a gently rolling bed of sand.
 sandy.world({
     name: "Ocean",
+    // Sea air is cool.
+    ambient: 15,
     generate: landscape({
         base: 0.9,
         amplitude: 0.05,
@@ -173,9 +177,11 @@ sandy.world({
     }),
 });
 
-// Arid dunes of sand over stone, bone dry.
+// Arid dunes of sand over stone, bone dry, and hot: well above where
+// Glauber's salt melts, so the crystals do not keep here.
 sandy.world({
     name: "Desert",
+    ambient: 38,
     generate: landscape({
         base: 0.5,
         amplitude: 0.2,

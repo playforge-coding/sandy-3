@@ -25,4 +25,8 @@ pub const INFO: MaterialInfo = MaterialInfo {
     draft: 0,
     tint: false,
     hidden: false,
+    // Loose grains pass heat on about as well as the rock they came from.
+    temperature: None,
+    hold: 0,
+    conduct: 48,
 };

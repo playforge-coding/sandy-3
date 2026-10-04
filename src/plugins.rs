@@ -33,9 +33,11 @@
 //!         w.fill(x, top, x, w.height - 1, "Soil");
 //!     }
 //! } });
+//! sandy.rule({ actor: "Water", above: 100, product: "Steam" });
 //! sandy.find("Water")                   // an id, or undefined
 //! sandy.paint(x, y, radius, material)   // material is a name or an id
 //! sandy.wind(x, y, radius, dvx, dvy)
+//! sandy.heat(x, y, radius, degrees)     // negative cools
 //! sandy.noise({ seed: 1, frequency: 0.01, octaves: 4 })
 //! sandy.width, sandy.height             // the grid, in cells
 //! ```
@@ -62,7 +64,7 @@
 //! fill in the properties and the reaction rules. A tool is different. It runs
 //! on the CPU once a frame, at cursor rate, so a real JavaScript function is
 //! fine there. Even so, the function is not handed the simulation.
-//! `sandy.paint` and `sandy.wind` queue a [`Command`], and the app drains the
+//! `sandy.paint`, `sandy.wind` and `sandy.heat` queue a [`Command`], and the app drains the
 //! queue and applies it once the script has returned, so the script engine and
 //! the GPU state never have to know about each other.
 //!
@@ -154,6 +156,8 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("salt.js", include_str!("plugins/salt.js")),
     // Sulfate retunes a rule of salt's, so salt has to be in first.
     ("sulfate.js", include_str!("plugins/sulfate.js")),
+    // The torch and the frost name nothing: they only heat and cool.
+    ("torch.js", include_str!("plugins/torch.js")),
     // The worlds only name materials when they are generated, so they could
     // go anywhere, but the panel lists them in this order.
     ("worlds.js", include_str!("plugins/worlds.js")),
@@ -198,6 +202,14 @@ pub enum Command {
         dvx: f32,
         dvy: f32,
     },
+    /// Warm or cool a disk, as the torch does. The push is in degrees at the
+    /// centre, negative to cool.
+    Heat {
+        x: i32,
+        y: i32,
+        radius: i32,
+        degrees: f32,
+    },
 }
 
 impl Command {
@@ -217,6 +229,12 @@ impl Command {
                 dvx,
                 dvy,
             } => sim.add_wind_disk(x, y, radius, dvx, dvy),
+            Command::Heat {
+                x,
+                y,
+                radius,
+                degrees,
+            } => sim.heat_disk(x, y, radius, degrees),
         }
     }
 }
@@ -279,11 +297,12 @@ struct PluginTool {
     on_drag: Callback,
 }
 
-/// A world preset a script registered: a name for the panel and the function
-/// that paints it.
+/// A world preset a script registered: a name for the panel, the function
+/// that paints it, and the temperature its air is at, if it said.
 struct PluginWorld {
     name: String,
     generate: Callback,
+    ambient: Option<f32>,
 }
 
 /// Everything the `sandy` functions write to. The closures behind them each
@@ -378,14 +397,23 @@ fn register_world<'js>(
     }
     let generate: Function = required(ctx, spec, "generate")?;
     let generate = Persistent::save(ctx, generate);
+    let ambient: Option<f64> = field(ctx, spec, "ambient")?;
+    let ambient = ambient.map(|c| c as f32);
     let mut shared = shared.borrow_mut();
     match shared
         .worlds
         .iter_mut()
         .find(|entry| entry.name.eq_ignore_ascii_case(&name))
     {
-        Some(entry) => entry.generate = generate,
-        None => shared.worlds.push(PluginWorld { name, generate }),
+        Some(entry) => {
+            entry.generate = generate;
+            entry.ambient = ambient;
+        }
+        None => shared.worlds.push(PluginWorld {
+            name,
+            generate,
+            ambient,
+        }),
     }
     shared.report.worlds += 1;
     Ok(())
@@ -777,6 +805,16 @@ impl Plugins {
             .collect()
     }
 
+    /// The ambient temperature world number `index` asked for, in degrees
+    /// Celsius, or `None` if it did not say, or there is no such world.
+    pub fn world_ambient(&self, index: usize) -> Option<f32> {
+        self.shared
+            .borrow()
+            .worlds
+            .get(index)
+            .and_then(|entry| entry.ambient)
+    }
+
     /// Build world number `index` from `seed`: run its `generate` function
     /// over a fresh canvas and hand back the grid it painted, one material
     /// per cell from the top left, for [`crate::sim::Simulation::load`].
@@ -883,7 +921,6 @@ fn install_sandy<'js>(ctx: &Ctx<'js>, shared: &Rc<RefCell<Shared>>) -> rquickjs:
             move |ctx: Ctx<'js>, spec: Object<'js>| -> rquickjs::Result<()> {
                 let shared = &mut *s.borrow_mut();
                 let actor = resolve(&ctx, &shared.registry, &spec.get("actor")?, "actor")?;
-                let trigger = resolve(&ctx, &shared.registry, &spec.get("trigger")?, "trigger")?;
                 let product = resolve(&ctx, &shared.registry, &spec.get("product")?, "product")?;
                 let look = look_from(&ctx, optional(&ctx, &spec, "look", None)?)?;
                 let chance: u32 = optional(&ctx, &spec, "chance", 1)?;
@@ -893,12 +930,38 @@ fn install_sandy<'js>(ctx: &Ctx<'js>, shared: &Rc<RefCell<Shared>>) -> rquickjs:
                         "chance is one in how many ticks, so it cannot be 0",
                     ));
                 }
+                let above = degrees(&ctx, &spec, "above")?;
+                let below = degrees(&ctx, &spec, "below")?;
+                if let (Some(above), Some(below)) = (above, below)
+                    && above >= below
+                {
+                    return Err(fail(
+                        &ctx,
+                        format!("a rule above {above} and below {below} can never fire"),
+                    ));
+                }
+                // A rule can be set off by a neighbour, by a temperature, or
+                // by both. One with neither would fire on nothing at all.
+                let trigger: Value<'js> = spec.get("trigger")?;
+                let trigger = if trigger.type_of().is_void() {
+                    if above.is_none() && below.is_none() {
+                        return Err(fail(
+                            &ctx,
+                            "a rule needs a 'trigger', or a temperature it fires 'above' or 'below'",
+                        ));
+                    }
+                    None
+                } else {
+                    Some(resolve(&ctx, &shared.registry, &trigger, "trigger")?)
+                };
                 shared.registry.add_rule(Rule {
                     actor,
                     trigger,
                     product,
                     look,
                     chance,
+                    above,
+                    below,
                 });
                 shared.report.rules += 1;
                 shared.stale = true;
@@ -975,6 +1038,22 @@ fn install_sandy<'js>(ctx: &Ctx<'js>, shared: &Rc<RefCell<Shared>>) -> rquickjs:
                     radius: clamp_radius(radius),
                     dvx: dvx as f32,
                     dvy: dvy as f32,
+                });
+            },
+        )?,
+    )?;
+
+    let s = shared.clone();
+    sandy.set(
+        "heat",
+        Function::new(
+            ctx.clone(),
+            move |x: f64, y: f64, radius: f64, degrees: f64| {
+                s.borrow_mut().commands.push(Command::Heat {
+                    x: x.round() as i32,
+                    y: y.round() as i32,
+                    radius: clamp_radius(radius),
+                    degrees: degrees as f32,
                 });
             },
         )?,
@@ -1176,7 +1255,28 @@ fn material_from<'js>(ctx: &Ctx<'js>, spec: &Object<'js>) -> rquickjs::Result<Ma
         draft: optional(ctx, spec, "draft", 0)?,
         tint: optional(ctx, spec, "tint", false)?,
         hidden: optional(ctx, spec, "hidden", false)?,
+        temperature: degrees(ctx, spec, "temperature")?,
+        hold: optional(ctx, spec, "hold", 0)?,
+        conduct: optional(ctx, spec, "conduct", 64)?,
     })
+}
+
+/// A temperature in degrees Celsius, which may be missing. Whole degrees are
+/// all a cell can hold, so a fraction is rounded, and anything a cell could
+/// not hold is refused.
+fn degrees<'js>(ctx: &Ctx<'js>, spec: &Object<'js>, key: &str) -> rquickjs::Result<Option<i16>> {
+    let Some(value) = field::<f64>(ctx, spec, key)? else {
+        return Ok(None);
+    };
+    let coldest = -273.0;
+    let hottest = f64::from(crate::kernels::celsius(crate::kernels::TEMP_MAX - 1));
+    if !value.is_finite() || !(coldest..=hottest).contains(&value) {
+        return Err(fail(
+            ctx,
+            format!("'{key}' should be a temperature from {coldest} to {hottest} degrees"),
+        ));
+    }
+    Ok(Some(value.round() as i16))
 }
 
 /// A material named by a script: its id, or its name in any case.
@@ -1374,15 +1474,110 @@ mod tests {
         assert_eq!(info.jitter, 0);
         assert_eq!(info.draft, 0, "draft defaults to zero");
         assert!(info.pickable(), "hidden defaults to false");
+        assert_eq!(info.temperature, None, "no temperature of its own");
+        assert_eq!(info.hold, 0, "and nothing to hold to");
+        assert_eq!(info.conduct, 64, "conducts middlingly");
 
         let rule = registry
             .rules()
             .iter()
-            .find(|rule| rule.actor == STONE && rule.trigger == acid)
+            .find(|rule| rule.actor == STONE && rule.trigger == Some(acid))
             .expect("the rule was registered");
         assert_eq!(rule.product, EMPTY);
         assert_eq!(rule.look, Look::Around);
         assert_eq!(rule.chance, 6);
+    }
+
+    #[test]
+    fn a_rule_can_fire_on_temperature_with_or_without_a_trigger() {
+        let mut plugins = Plugins::new();
+        plugins
+            .load(
+                "heat.js",
+                r#"
+                sandy.material({ name: "Ice", color: [1, 2, 3], density: 255,
+                                 temperature: -10, hold: 0, conduct: 200 });
+                sandy.rule({ actor: "Ice", above: 0, product: "Water", chance: 2 });
+                sandy.rule({ actor: "Water", below: 0.4, product: "Ice", chance: 30 });
+                sandy.rule({ actor: "Stone", trigger: "Lava", above: 700, product: "Sand" });
+                "#,
+            )
+            .unwrap();
+        {
+            let registry = plugins.registry();
+            let ice = registry.find("Ice").unwrap();
+            let info = &registry.materials()[ice as usize];
+            assert_eq!(info.temperature, Some(-10));
+            assert_eq!(info.conduct, 200);
+
+            let rule = |actor: MaterialId| {
+                registry
+                    .rules()
+                    .iter()
+                    .find(|rule| rule.actor == actor)
+                    .expect("the rule was registered")
+            };
+            let melt = rule(ice);
+            assert_eq!(melt.trigger, None, "no neighbour needed");
+            assert_eq!((melt.above, melt.below), (Some(0), None));
+            assert_eq!(melt.product, WATER);
+            let freeze = registry
+                .rules()
+                .iter()
+                .find(|rule| rule.actor == WATER && rule.trigger.is_none())
+                .unwrap();
+            assert_eq!(freeze.below, Some(0), "rounded to a whole degree");
+            let warm_touch = rule(STONE);
+            assert_eq!(
+                warm_touch.trigger,
+                Some(LAVA),
+                "a trigger and a range together"
+            );
+            assert_eq!(warm_touch.above, Some(700));
+        }
+
+        // A rule with nothing to set it off is refused, and so is a range
+        // that nothing could be in.
+        let err = plugins
+            .load(
+                "bad.js",
+                r#"sandy.rule({ actor: "Sand", product: "Stone" });"#,
+            )
+            .unwrap_err();
+        assert!(err.contains("trigger"), "{err}");
+        let err = plugins
+            .load(
+                "worse.js",
+                r#"sandy.rule({ actor: "Sand", above: 50, below: 20, product: "Stone" });"#,
+            )
+            .unwrap_err();
+        assert!(err.contains("never fire"), "{err}");
+        let err = plugins
+            .load(
+                "cold.js",
+                r#"sandy.material({ name: "Void", color: [0, 0, 0], density: 1, temperature: -300 });"#,
+            )
+            .unwrap_err();
+        assert!(err.contains("temperature"), "{err}");
+    }
+
+    #[test]
+    fn a_world_can_say_how_warm_its_air_is() {
+        let mut plugins = Plugins::new();
+        plugins
+            .load(
+                "worlds.js",
+                r#"
+                sandy.world({ name: "Hot", ambient: 35, generate: (w) => {} });
+                sandy.world({ name: "Mild", generate: (w) => {} });
+                "#,
+            )
+            .unwrap();
+        let hot = plugins.world_index("Hot").unwrap();
+        let mild = plugins.world_index("Mild").unwrap();
+        assert_eq!(plugins.world_ambient(hot), Some(35.0));
+        assert_eq!(plugins.world_ambient(mild), None);
+        assert_eq!(plugins.world_ambient(99), None);
     }
 
     #[test]
@@ -1606,7 +1801,10 @@ mod tests {
             let acid = registry.find(name).expect("each acid has a plugin");
             assert!(registry.materials()[acid as usize].liquid);
             assert!(
-                registry.rules().iter().any(|rule| rule.trigger == acid),
+                registry
+                    .rules()
+                    .iter()
+                    .any(|rule| rule.trigger == Some(acid)),
                 "{name} should have rules that fire next to it"
             );
         }
@@ -1648,7 +1846,7 @@ mod tests {
         );
         drop(registry);
         assert_eq!(plugins.names(Kind::Brush), ["Disk", "Spray"]);
-        assert_eq!(plugins.names(Kind::Tool), ["Fan"]);
+        assert_eq!(plugins.names(Kind::Tool), ["Fan", "Torch", "Frost"]);
         assert_eq!(
             plugins.world_names(),
             ["Forest", "Plains", "Ocean", "Desert", "Caverns"]

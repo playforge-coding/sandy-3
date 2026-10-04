@@ -57,7 +57,8 @@ use rquickjs::{
 use crate::app::wind_tool;
 use crate::capture::{self, Capture};
 use crate::gpu::{Renderer, TICK_DT};
-use crate::materials::{MaterialId, Registry};
+use crate::kernels;
+use crate::materials::{AMBIENT, MaterialId, Registry};
 use crate::plugins::{
     self, Kind, Plugins, Sink, Stroke, clamp_radius, describe, fail, optional, resolve,
 };
@@ -380,6 +381,25 @@ fn install_sim<'js>(ctx: &Ctx<'js>, slot: &Rc<Slot>, grid: Grid) -> rquickjs::Re
         );
         Ok(())
     });
+    define!("heat", |host,
+                     ctx,
+                     x: f64,
+                     y: f64,
+                     radius: f64,
+                     degrees: f64| {
+        host.sim
+            .heat_disk(coord(x), coord(y), clamp_radius(radius), degrees as f32);
+        Ok(())
+    });
+    define!("ambient", |host, ctx, degrees: Opt<f64>| {
+        if let Some(degrees) = degrees.0 {
+            if !degrees.is_finite() {
+                return Err(fail(&ctx, "the ambient temperature should be a number"));
+            }
+            host.sim.set_ambient(degrees as f32);
+        }
+        Ok(f64::from(host.sim.ambient()))
+    });
     define!("clear", |host, ctx| {
         host.sim.clear();
         Ok(())
@@ -404,6 +424,13 @@ fn install_sim<'js>(ctx: &Ctx<'js>, slot: &Rc<Slot>, grid: Grid) -> rquickjs::Re
             .read_cell(coord(x), coord(y))
             .map_err(|err| fail(&ctx, err))?;
         Ok(word.map(|word| (word & 0xff) as MaterialId))
+    });
+    define!("temperature", |host, ctx, x: f64, y: f64| {
+        let word = host
+            .sim
+            .read_cell(coord(x), coord(y))
+            .map_err(|err| fail(&ctx, err))?;
+        Ok(word.map(|word| f64::from(kernels::celsius(kernels::cell_kelvin(word)))))
     });
     define!("count", |host, ctx, material: Value<'js>| {
         let material = host.material(&ctx, &material)?;
@@ -554,6 +581,8 @@ impl Host<'_> {
             .plugins
             .generate_in(ctx, index, seed)
             .map_err(|err| fail(ctx, err))?;
+        self.sim
+            .set_ambient(self.plugins.world_ambient(index).unwrap_or(AMBIENT));
         self.sim.load(&cells);
         self.controls.world = index;
         self.controls.set_seed(seed);
@@ -823,6 +852,10 @@ impl Host<'_> {
                 .iter()
                 .map(|&word| (word & 0xff) as MaterialId)
                 .collect(),
+            kelvin: cells
+                .iter()
+                .map(|&word| kernels::cell_kelvin(word) as u16)
+                .collect(),
             wind,
             registry: self.plugins.registry().clone(),
         })
@@ -849,6 +882,9 @@ impl Host<'_> {
                 entry.set("windborne", info.windborne)?;
                 entry.set("glow", info.glow)?;
                 entry.set("draft", info.draft)?;
+                entry.set("temperature", info.temperature)?;
+                entry.set("hold", info.hold)?;
+                entry.set("conduct", info.conduct)?;
                 Ok(entry)
             })
             .collect()
@@ -881,6 +917,8 @@ pub struct Snapshot {
     wind_width: u32,
     ticks: u32,
     cells: Vec<MaterialId>,
+    /// Each cell's temperature, in the kelvin the cell word holds.
+    kelvin: Vec<u16>,
     /// One velocity per wind cell, laid out `wind_width` across.
     wind: Vec<[f32; 2]>,
     /// The materials as they were, so a name can still be looked up.
@@ -937,6 +975,13 @@ impl Snapshot {
     /// The material at a cell, or undefined off the grid.
     fn get(&self, x: f64, y: f64) -> Option<MaterialId> {
         self.index(x, y).map(|i| self.cells[i])
+    }
+
+    /// The temperature at a cell in degrees Celsius, or undefined off the
+    /// grid.
+    fn temperature(&self, x: f64, y: f64) -> Option<f64> {
+        self.index(x, y)
+            .map(|i| f64::from(kernels::celsius(u32::from(self.kelvin[i]))))
     }
 
     /// How many cells hold a material.

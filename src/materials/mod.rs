@@ -113,7 +113,30 @@ pub struct MaterialInfo {
     /// For an in-between state that only ever exists because another material
     /// produces it, and that would make no sense painted on its own.
     pub hidden: bool,
+    /// The temperature this material is at when left to itself, in degrees
+    /// Celsius, or `None` for whatever the air is. A cell is painted at this,
+    /// and `hold` says how hard it pulls back to it afterwards. Lava and fire
+    /// are hot; nearly everything else has no temperature of its own and
+    /// takes whatever heat it is given.
+    pub temperature: Option<i16>,
+    /// How hard a cell pulls back to its `temperature` every tick, 0–255.
+    /// Zero is not at all: the cell keeps whatever heat it has, and only
+    /// its neighbours change it. 255 is pinned there, which is what makes
+    /// lava and fire sources of heat rather than things that cool. The air
+    /// has a little, so the world drifts back to its ambient temperature.
+    pub hold: u8,
+    /// How readily heat passes between a cell of this and its neighbours,
+    /// 0–255. The exchange between two cells goes at the lower of their two
+    /// values, so a poor conductor insulates whatever it touches. Water and
+    /// the acids are good conductors, rock is middling, wood is poor. Read by
+    /// [`crate::kernels::react`].
+    pub conduct: u8,
 }
+
+/// The temperature a world is at by default, in degrees Celsius: what the air
+/// pulls back to, and what everything without a temperature of its own is
+/// painted at. A world can set its own; see [`crate::plugins`].
+pub const AMBIENT: f32 = 20.0;
 
 /// The density of an empty cell. It is an ordinary value in the same ordering as
 /// everything else, so a material lighter than this floats up through the air on
@@ -131,8 +154,9 @@ pub const AIR_DENSITY: u8 = 20;
 pub struct Rule {
     /// The material this rule applies to.
     pub actor: MaterialId,
-    /// The neighbouring material that sets it off.
-    pub trigger: MaterialId,
+    /// The neighbouring material that sets it off, or `None` for a rule that
+    /// needs no neighbour and fires on temperature alone.
+    pub trigger: Option<MaterialId>,
     /// What the actor becomes.
     pub product: MaterialId,
     /// Which neighbours count (see [`Look`]).
@@ -140,6 +164,42 @@ pub struct Rule {
     /// Rarity: the reaction fires with probability `1/chance` per tick, so a
     /// larger number makes it creep rather than happen at once. `1` is instant.
     pub chance: u32,
+    /// Only fire when the cell is hotter than this, in degrees Celsius.
+    pub above: Option<i16>,
+    /// Only fire when the cell is colder than this, in degrees Celsius.
+    pub below: Option<i16>,
+}
+
+impl Rule {
+    /// A rule set off by a neighbour, at any temperature: the kind every
+    /// rule was before there was a temperature.
+    pub const fn contact(
+        actor: MaterialId,
+        trigger: MaterialId,
+        product: MaterialId,
+        look: Look,
+        chance: u32,
+    ) -> Self {
+        Rule {
+            actor,
+            trigger: Some(trigger),
+            product,
+            look,
+            chance,
+            above: None,
+            below: None,
+        }
+    }
+
+    /// Whether this rule and `other` are the same rule as far as replacing
+    /// goes: the same actor, set off by the same thing, looking the same way.
+    fn same_slot(&self, other: &Rule) -> bool {
+        self.actor == other.actor
+            && self.trigger == other.trigger
+            && self.look == other.look
+            && self.above == other.above
+            && self.below == other.below
+    }
 }
 
 /// Which neighbouring cells a [`Rule`] inspects.
@@ -256,15 +316,13 @@ impl Registry {
     }
 
     /// Add a reaction. Rules are tried in the order they were added, and a
-    /// rule for the same actor, trigger and look replaces the old one and
-    /// goes to the end of that order. So a pair can have one rule per way of
-    /// looking, a plugin can retune a built-in rule, and one that adds a
-    /// narrower rule for a pair can register the wider one again after it to
-    /// make sure its own is tried first.
+    /// rule for the same actor, trigger, look and temperature range replaces
+    /// the old one and goes to the end of that order. So a pair can have one
+    /// rule per way of looking, a plugin can retune a built-in rule, and one
+    /// that adds a narrower rule for a pair can register the wider one again
+    /// after it to make sure its own is tried first.
     pub fn add_rule(&mut self, rule: Rule) {
-        self.rules.retain(|old| {
-            old.actor != rule.actor || old.trigger != rule.trigger || old.look != rule.look
-        });
+        self.rules.retain(|old| !old.same_slot(&rule));
         self.rules.push(rule);
     }
 }
@@ -319,36 +377,48 @@ mod tests {
     fn a_rule_for_the_same_pair_and_look_replaces_the_old_one_and_goes_last() {
         let mut registry = Registry::builtin();
         let before = registry.rules().len();
-        registry.add_rule(Rule {
-            actor: WATER,
-            trigger: LAVA,
-            product: SAND,
-            look: Look::Ortho,
-            chance: 3,
-        });
+        registry.add_rule(Rule::contact(WATER, LAVA, SAND, Look::Ortho, 3));
         assert_eq!(registry.rules().len(), before);
         let last = registry.rules().last().unwrap();
-        assert_eq!((last.actor, last.trigger), (WATER, LAVA));
+        assert_eq!((last.actor, last.trigger), (WATER, Some(LAVA)));
         assert_eq!(last.product, SAND);
         assert_eq!(last.chance, 3);
 
         // The same pair looking another way is a rule of its own.
-        registry.add_rule(Rule {
-            actor: WATER,
-            trigger: LAVA,
-            product: SOIL,
-            look: Look::Below,
-            chance: 1,
-        });
+        registry.add_rule(Rule::contact(WATER, LAVA, SOIL, Look::Below, 1));
         assert_eq!(registry.rules().len(), before + 1);
 
-        registry.add_rule(Rule {
-            actor: SAND,
-            trigger: WATER,
-            product: SOIL,
-            look: Look::Below,
-            chance: 1,
-        });
+        registry.add_rule(Rule::contact(SAND, WATER, SOIL, Look::Below, 1));
         assert_eq!(registry.rules().len(), before + 2);
+    }
+
+    #[test]
+    fn temperature_rules_for_one_material_are_told_apart_by_their_range() {
+        // Water boiling and water freezing are both rules with no trigger,
+        // so the range has to be part of what makes a rule the same one.
+        let mut registry = Registry::builtin();
+        let before = registry.rules().len();
+        let thermal = |above, below, product| Rule {
+            actor: WATER,
+            trigger: None,
+            product,
+            look: Look::Ortho,
+            chance: 1,
+            above,
+            below,
+        };
+        registry.add_rule(thermal(Some(100), None, SAND));
+        registry.add_rule(thermal(None, Some(0), STONE));
+        assert_eq!(registry.rules().len(), before + 2);
+
+        // The same range again replaces.
+        registry.add_rule(thermal(Some(100), None, SOIL));
+        assert_eq!(registry.rules().len(), before + 2);
+        let boil = registry
+            .rules()
+            .iter()
+            .find(|rule| rule.above == Some(100))
+            .unwrap();
+        assert_eq!(boil.product, SOIL);
     }
 }

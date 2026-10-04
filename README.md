@@ -28,15 +28,15 @@ Painted from the on-screen picker, or with the number keys:
 |----------|--------------|-------|
 | **Sand** | powder, falls and piles | leans in a breeze; a gust lifts it off the ground and carries it |
 | **Stone** | solid, immovable | |
-| **Water** | liquid, runny | finds its level fast; boils to steam on fire or lava, quenching the lava to black sand; spits into steam with sulfuric acid, and thins hydrochloric acid out into more of itself; soaks up hydrogen chloride and turns to hydrochloric acid; dissolves salt into salt water |
-| **Lava** | liquid, very thick | heaps into a mound and oozes rather than runs; glows; quenched to black sand by water or hydrochloric acid, which skins a pool over and sinks under a flow that reaches the sea; crusts over to stone under sulfuric acid |
+| **Water** | liquid, runny | finds its level fast; boils to steam at 100°C, on fire or lava or under the torch, quenching the lava to black sand; spits into steam with sulfuric acid, and thins hydrochloric acid out into more of itself; soaks up hydrogen chloride and turns to hydrochloric acid; dissolves salt into salt water |
+| **Lava** | liquid, very thick | heaps into a mound and oozes rather than runs; glows; a source of heat at 1100°C that warms the rock around it; quenched to black sand by water or hydrochloric acid, which skins a pool over and sinks under a flow that reaches the sea; crusts over to stone under sulfuric acid |
 | **Soil** | solid, immovable | terrain; a hillside of it holds its shape |
 | **Hydrochloric Acid** | liquid, runny | a little thicker than water and heavier, so it sinks to the bottom of a pond, thinning into it as it goes; eats through stone and soil fast, fizzing as it does; boils off on lava or fire, quenching the lava as water does, and puts fire out; leaves wood alone; gives up its gas where it touches sulfuric acid |
 | **Sulfuric Acid** | liquid, thick | oily, slow to level, and heavy enough to sink under water and hydrochloric acid; spits into steam with water; pulls hydrogen chloride gas out of hydrochloric acid and out of salt; eats stone and soil slowly; chars wood and leaves, soaking on in through the char so a pool blackens much deeper than a splash; fumes away on lava or fire only slowly, and crusts lava over to stone |
-| **Fire** | gas, rises | flickers out in about half a second; boils water; heats the air above it; burns yellow next to salt |
-| **Steam** | gas, rises | boiled off water or either acid by fire or lava, and given off by the acids as they work; heats the air above it and mists it white; thins away, or condenses on a ceiling and rains |
-| **Wood** | solid, immovable | a tree trunk; catches from fire or lava, slowly; sulfuric acid chars it |
-| **Leaves** | solid, immovable | a tree's canopy; catches in a moment; sulfuric acid chars it |
+| **Fire** | gas, rises | flickers out in about half a second; a source of heat at 800°C; boils water; heats the air above it; burns yellow next to salt |
+| **Steam** | gas, rises | boiled off water or either acid by fire or lava, and given off by the acids as they work; heats the air above it and mists it white; thins away, or condenses on a ceiling, or under the Frost tool, and rains |
+| **Wood** | solid, immovable | a tree trunk; catches from fire or lava, slowly, or on its own above 300°C; a poor conductor of heat; sulfuric acid chars it |
+| **Leaves** | solid, immovable | a tree's canopy; catches in a moment, or on its own above 250°C; sulfuric acid chars it |
 | **Smoke** | gas, rises | given off by wood and leaves as they burn, but not by fire alone; rises slower than steam and lasts longer; stains the air it passes through |
 | **Black Sand** | powder, falls and piles | the glassy grit lava shatters into where water quenches it; as heavy as sand |
 | **Char** | solid, immovable | what sulfuric acid leaves of wood and leaves, standing where they stood; acid lying on it soaks in; burns, slower than wood and with no smoke |
@@ -45,7 +45,7 @@ Painted from the on-screen picker, or with the number keys:
 | **Salt Water** | liquid, runny | what water becomes with salt in it; heavier than fresh water, so it sinks under it in a layer; boils off on fire or lava like water, leaving a crust of salt; lava running into it gives off a little hydrogen chloride with the steam, as it does in real life; the Ocean is made of it |
 | **Sodium Sulfate** | powder, falls and piles | chalky white; what sulfuric acid leaves of salt; dissolves in water into sulfate water; a grain of it in sulfate water starts a crystal; turns a flame yellow |
 | **Sulfate Water** | liquid, runny | heavier than salt water, so it lies under it; grows Glauber's salt off any grain of sodium sulfate in it, and slowly crusts over where it is open to the air; otherwise water, boiling off to leave sodium sulfate |
-| **Glauber's Salt** | solid, immovable | clear, glassy crystals that grow up out of sulfate water in needles, now and then branching into a sheaf; heat drives the water out of them and they fall back to powder |
+| **Glauber's Salt** | solid, immovable | clear, glassy crystals that grow up out of sulfate water in needles, now and then branching into a sheaf; above 32°C the water comes out of them and they fall back to powder |
 
 The last fifteen come from the built-in plugins (see [Plugins](#plugins)), and
 that is the order the picker lists them in after the five above.
@@ -72,14 +72,55 @@ through the water, thickening a little as it goes and now and then putting
 out another beside it. Only the tip grows quickly: that is a material of its
 own, kept out of the picker, which the water above it joins and which leaves
 plain crystal behind as it climbs. In real life the crystals are mostly grown
-by cooling a hot solution, and melt again at 32°C. There is no temperature
-yet, so for now they only grow from a grain or a dried crust, and only fire
-and lava undo them.
+by cooling a hot solution, and melt again at 32°C. Here they grow from a
+grain or a dried crust, and come apart at that temperature: hold the torch
+near them, or grow them in the desert, and they fall back to powder.
 
 Hydrogen chloride is the one gas that sinks. It is heavier than the air, but
 only a little, so rather than falling like sand it settles slowly, riding any
 breeze on the way down, and once it is down it spreads out along the ground
 and fills whatever low places it finds.
+
+## Temperature
+
+Every cell has a temperature, and it travels with the cell: a hot grain
+stays hot as it falls. Each tick a cell trades some heat with the four cells
+around it, faster between good conductors, so a pond warms through evenly
+and a wall of rock gets hot through slowly, and a wood beam hardly at all.
+What one cell gains the other loses, so heat is kept, except where a
+material makes it or sheds it. Lava and fire are pinned at their own
+temperatures, eleven hundred degrees and eight hundred, and warm whatever
+they touch for as long as they are there. The air drifts back to the
+world's own temperature a little every tick, so a flame warms the air for a
+cell or two around it and no further, and heat does not pile up in the sky.
+Everything else, sand, stone, water, keeps whatever heat it is given until
+its neighbours take it away.
+
+Materials act on it. Water boils at a hundred degrees however it got there,
+so a pond over a lava pool boils from the bottom and a kettle of it heats
+through from a hot stone beside it. Wood catches at about three hundred
+degrees and leaves a little sooner, which is how a fire jumps a gap to the
+next branch through the hot air between. Glauber's salt melts at thirty-two.
+Steam holds itself at a hundred and never cools far on its own, but chilled
+well below that, which the Frost tool does, it condenses and rains out.
+The old contact rules are still there, so a flame against water boils it
+the instant it touches, as it always did; the heat does the same job a
+tick later, and reaches where a touch cannot.
+
+Each world has a climate: the forest is at twenty degrees, the plains a
+little warmer, the ocean cool, the caverns cooler, and the desert hot enough
+that Glauber's salt will not keep there. The panel's View section has a
+Show heat box, also on the **H** key, which colours the whole world by
+temperature instead, from a night blue through the blue of room temperature,
+green for hot water, yellow for kindling and red for flame, out to white at
+lava. It is the way to see what a torch or a lava pool is doing to the rock
+around it.
+
+Hot things do not yet rise because they are hot: fire and steam push the air
+up by a number of their own, as they did before, rather than by their
+temperature, and heat in the air does not blow along with the wind. Nothing
+has a heat capacity either, so a drop of water warms as fast as a grain of
+sand. Those can follow.
 
 ## Brushes and tools
 
@@ -98,6 +139,8 @@ brush, the plain one included, and every other tool is a plugin (see
 |------|--------------|
 | **Wind** | sweep the cursor to blow a gust that way |
 | **Fan** | blow a steady updraft where the cursor is held |
+| **Torch** | heat whatever the cursor is held over, air included, sixty degrees a frame |
+| **Frost** | the same, the other way: cool it sixty degrees a frame |
 
 Painting **Eraser** is painting air, with whichever brush is picked.
 
@@ -160,6 +203,7 @@ world appears.
 | **R** | roll a new seed and build the world from it |
 | **S** | take a screenshot |
 | **V** | start a recording, or stop the one running |
+| **H** | colour the world by temperature, or back by material |
 
 The panel drives the same state as the shortcuts, so the two stay in step.
 On a touchscreen, a finger draws as the mouse does; a second finger landing
@@ -273,7 +317,7 @@ signing identity to go anywhere, so it is not released here.
 A plugin is one JavaScript file. Drop it on the window and it loads on the
 spot. Leave it in a `plugins` folder in the directory the game is run from
 (on a phone, the app's own folder; see [On a phone](#on-a-phone)) and it
-loads at startup. Sixteen are built into the binary and always there,
+loads at startup. Seventeen are built into the binary and always there,
 from [`src/plugins/`](src/plugins/): `hydrochloric.js` and `sulfuric.js`
 add the two acids, `fire.js` and `steam.js` add fire and steam, `wood.js` adds
 wood and leaves and the rules that make them burn, `smoke.js` adds what they
@@ -284,9 +328,9 @@ salt, salt water and the yellow flame, `sulfate.js` adds sodium sulfate and
 the crystals it grows, `disk.js` is
 the plain brush,
 `spray.js` a brush that sprinkles grains, `fan.js` a tool that blows an
-updraft, `worlds.js` the four landscapes and `caverns.js` the fifth. They
-are ordinary scripts that go through the same loader as a dropped file, so
-they double as worked examples.
+updraft, `torch.js` a tool that heats and one that cools, `worlds.js` the four landscapes and
+`caverns.js` the fifth. They are ordinary scripts that go through the same
+loader as a dropped file, so they double as worked examples.
 
 A script has a `sandy` object in scope and registers things through it:
 
@@ -305,10 +349,27 @@ const acid = sandy.material({
     draft: 0,                 // upward push on the air each tick, default 0
     tint: false,              // stain the air with its colour, default false
     hidden: false,            // keep it out of the picker, default false
+    temperature: 20,          // its own temperature in °C; default the air's
+    hold: 0,                  // how hard it pulls back to that, 0 to 255
+    conduct: 160,             // how readily heat passes through it, default 64
 });
 
 // Stone next to acid dissolves, one tick in six.
 sandy.rule({ actor: "Stone", trigger: acid, product: "Empty", look: "around", chance: 6 });
+
+// Acid boils at 120°C, whatever heated it; no neighbour needed.
+sandy.rule({ actor: acid, above: 120, product: "Steam" });
+
+// Only near a flame, and only once it is warm.
+sandy.rule({ actor: "Wood", trigger: "Fire", above: 150, product: "Fire", look: "around", chance: 4 });
+
+// A tool: heats what the cursor is over, forty degrees a frame.
+sandy.tool({
+    name: "Match",
+    onDrag: (t) => {
+        sandy.heat(t.x, t.y, t.radius, 40);
+    },
+});
 
 // A brush: paints the chosen material, its own way.
 sandy.brush({
@@ -326,9 +387,10 @@ sandy.tool({
     },
 });
 
-// A world: paints a whole landscape from a seed.
+// A world: paints a whole landscape from a seed, in air at 30°C.
 sandy.world({
     name: "Hills",
+    ambient: 30,
     generate: (w) => {
         const hills = sandy.noise({ seed: w.seed, frequency: 0.01, octaves: 4 });
         for (let x = 0; x < w.width; x++) {
@@ -341,19 +403,32 @@ sandy.world({
 
 A material is referred to by its name, in any case, or by the id that
 `sandy.material` returns. `look` is `ortho` (the default), `around`, `above`
-or `below`, and `chance` is one in how many ticks the rule fires. Registering
+or `below`, and `chance` is one in how many ticks the rule fires. A rule
+fires `above` or `below` a temperature in °C, or between the two, and one
+with a temperature needs no `trigger`: it fires on the heat alone. A rule
+with both needs both. Registering
 a name that is already taken replaces the old entry and keeps its place, so
 dropping a file on the window a second time reloads it, and a plugin can
 retune a built-in material or brush. Each load runs as a module of its own,
 so a `const` at the top of a file is no trouble on reload.
 
+A material's `temperature` is what a cell of it is painted at and what it
+pulls back towards, by `hold` out of 255 every tick: 0 is not at all, so
+the cell keeps whatever heat its neighbours give it, and 255 is pinned
+there, which is what makes lava and fire sources of heat. A material with
+no `temperature` is painted at the air's. `conduct` is how readily heat
+passes between a cell of it and its neighbours; the trade between two cells
+goes at the lower of their two values, so a poor conductor insulates
+whatever it touches. Rock conducts at 48, water and the acids at 160, and
+the air and wood, both poor conductors, at 16.
+
 A cell tries its material's rules in the order they were registered and
 takes the first that matches, so a pair can have a rule for each way of
 looking, the narrower one first. Registering a rule with the same actor,
-trigger and look as an old one replaces it and moves it to the back of that
-order, which is how `steam.js` and `blacksand.js` retune the built-in
-quench: the water side to boil off rather than set, the lava side to
-shatter into sand rather than stone.
+trigger, look and temperature range as an old one replaces it and moves it
+to the back of that order, which is how `steam.js` and `blacksand.js`
+retune the built-in quench: the water side to boil off rather than set, the
+lava side to shatter into sand rather than stone.
 
 A brush and a tool are the same thing to the game: a function, `onDrag`,
 that runs once a frame while the mouse is held with it picked. The difference
@@ -361,16 +436,20 @@ is in the panel, where a brush sits with the materials and is picked alongside
 one, and a tool is picked instead. `t` carries the cursor cell (`x`, `y`),
 where it was the frame before (`px`, `py`, the same place on the first frame),
 `first`, the `radius` set in the panel, and the `material` chosen there. The
-two things a script can do to the world are `sandy.paint(x, y, radius,
+three things a script can do to the world are `sandy.paint(x, y, radius,
 material)`, which is what the plain brush does with exactly those arguments,
-and `sandy.wind(x, y, radius, dvx, dvy)`, which is the wind tool.
+`sandy.wind(x, y, radius, dvx, dvy)`, which is the wind tool, and
+`sandy.heat(x, y, radius, degrees)`, which is the torch: it warms the
+circle by that many degrees at the centre, fading to nothing at the rim,
+and cools it if the number is negative.
 `sandy.find(name)` gives a material's id or undefined, and `sandy.width` and
 `sandy.height` are the grid. Whatever a script asks for is queued and applied
 after it returns; a script is never handed the simulation.
 
 A world is a function, `generate`, that runs once when the world is built
 and is handed `w`: the `seed` from the panel, the grid's `width` and
-`height`, and four ways to paint. `w.set(x, y, material)` puts down one
+`height`, and four ways to paint. Beside it, `ambient` is the temperature
+the world's air is at, in °C, twenty if it does not say. `w.set(x, y, material)` puts down one
 cell, `w.get(x, y)` reads one back (an id, or undefined off the grid),
 `w.fill(x0, y0, x1, y1, material)` fills a rectangle with both corners
 included, and `w.disk(x, y, radius, material)` a circle. Coordinates are
@@ -452,12 +531,15 @@ sim.screenshot("heap.png");
 | `sim.paint(x, y, radius, material)` | a disk, as the plain brush paints one |
 | `sim.fill(x0, y0, x1, y1, material)` | a rectangle, both corners included |
 | `sim.wind(x, y, radius, dvx, dvy)` | a gust, as the wind tool blows one |
+| `sim.heat(x, y, radius, degrees)` | warm a disk, as the torch does; negative cools |
+| `sim.ambient(degrees)` | the air's temperature in °C, set if given; returns it |
 | `sim.clear()` | empty the world and still the air |
 | `sim.generate(world, seed)` | build a world by name, from a seed or a rolled one; returns the seed |
 | `sim.stroke({ ... })` | drive a brush or a tool along a path, as the mouse would |
 | `sim.pick({ ... })` | set what the panel has picked |
 | `sim.snapshot()` | the world and the wind at this moment, read back |
 | `sim.get(x, y)` | the material at one cell, or undefined off the grid |
+| `sim.temperature(x, y)` | the temperature at one cell in °C, or undefined off the grid |
 | `sim.count(material)` | how many cells hold a material |
 | `sim.screenshot(path)` | save a picture, written before it returns; returns the path |
 | `sim.record(path)`, `sim.stop()` | a recording, from the one to the other; both return the path |
@@ -474,6 +556,7 @@ a plugin. Coordinates are cells from the top left, and a fraction is rounded
 down. A path with no name for a screenshot or a recording goes to the
 `captures` folder in the panel's format; with one, the extension picks the
 format. A snapshot has `width`, `height` and `ticks`, and `get(x, y)`,
+`temperature(x, y)`,
 `count(material)`, `bounds(material)` (`[x0, y0, x1, y1]` with both corners
 included, or undefined), `highest(material)` and `lowest(material)` (the top
 and bottom rows holding it, or undefined), `center(material)` (`[x, y]`, or
@@ -570,6 +653,7 @@ src/
 │   ├── disk.js       the plain brush
 │   ├── spray.js      a brush
 │   ├── fan.js        a tool
+│   ├── torch.js      a tool that heats, and one that cools
 │   ├── worlds.js     four landscapes from one generator
 │   └── caverns.js    a world from a sheet of noise
 ├── scripting.rs    The control API: the `sim` object, and the host behind it
@@ -617,7 +701,19 @@ would have let it write whatever it liked in its own `update`.
 One tick is the wind's own passes, then `react` once, then `movement` three
 times.
 
-**`react`** is where the material rules fire. Every reaction is written from one
+**`react`** is where the heat moves and the material rules fire. A cell's
+word holds its material in the low byte, a grain of colour in the next, a
+liquid's heading in one bit above that, and its temperature in twelve bits
+above that, in kelvin, so the temperature is swapped about with the cell
+when it moves. Each tick every cell trades heat with its four neighbours: a
+share of the difference between them, the share being the lower of their
+two conductivities, and a quarter of that per neighbour. Both cells of a
+pair work that out from the same snapshot, so the trade balances and heat
+is conserved. The cell then pulls towards its material's own temperature
+by its hold. The sums are in whole degrees, with the rounding dithered by
+the kernel's hash so that a difference of one degree still closes.
+
+Then the rules. Every reaction is written from one
 cell's point of view: a water cell that can see lava next to it becomes stone.
 Lava says the mirror image of that, and between them the pair turns to rock
 wherever the two meet (the built-in plugins then retune both halves, to steam
@@ -626,7 +722,16 @@ one, so the whole grid can be decided at once from a single snapshot. The rules
 are grouped by the material they apply to, and each material's row in the
 props table says where its rules start and how many there are, so a cell only
 looks at the rules for what it is; most of the world is air, sand and stone,
-which have none, and those cells are done after one read.
+which have none, and those cells are done after one read of the rules. A
+rule is tested against the temperature the cell has just arrived at, and
+one with no trigger needs no neighbour. A product keeps the cell's
+temperature, unless the material made has one of its own, which it starts
+at: black sand comes away from a quench as hot as the lava was, and steam
+comes off at the boil whatever made it.
+
+The four neighbour reads for the heat are the one cost every cell now pays
+whether or not it has rules. It comes to a few percent of the tick, since
+the neighbours are in the same rows the pass is already reading.
 
 **`movement`** is where things fall. The usual CPU trick, scanning the grid
 bottom to top and moving one cell at a time, is exactly what a GPU cannot do, so
@@ -746,8 +851,9 @@ passes of their own. The grid's own passes are trimmed too: a cell only
 walks the rules for its own material, and the kernels are handed to wgpu
 without the bounds and division checks it would otherwise add, since they
 check every index themselves. Headless on an Apple M4, a tick of a forest
-world takes about seven milliseconds, so the world runs at full speed with
-room to spare and at double speed too.
+world takes about eight milliseconds, the heat being a third of one of
+those, so the world runs at full speed with room to spare and at double
+speed too.
 
 ## Adding a material
 
@@ -770,6 +876,9 @@ room to spare and at double speed too.
        draft: 0,
        tint: false,
        hidden: false,
+       temperature: None,
+       hold: 0,
+       conduct: 48,
    };
    ```
 
@@ -794,7 +903,10 @@ hundredths of a cell per tick; it is zero for everything but fire, steam and
 smoke. `tint` makes the air a cell sits in take on its colour, which the haze
 then shows. `hidden` keeps a material out of the picker and off the number
 keys, for an in-between state that only another material should make, like
-the soaked char that carries sulfuric acid into wood.
+the soaked char that carries sulfuric acid into wood. `temperature`, `hold`
+and `conduct` are its heat, as described under [Plugins](#plugins): what it
+is painted at and pulls back to, how hard, and how readily heat passes
+through it.
 A density below air's makes a material rise instead of fall, and one that is
 also a liquid licks sideways as it climbs, which is all a gas is here. One a
 little above air's, less than 16 more, sinks into the air slowly, with odds

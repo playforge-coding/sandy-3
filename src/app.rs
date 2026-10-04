@@ -45,7 +45,7 @@ use winit::window::{Window, WindowId};
 
 use crate::capture::Capture;
 use crate::gpu::State;
-use crate::materials::{EMPTY, MaterialId};
+use crate::materials::{AMBIENT, EMPTY, MaterialId};
 use crate::mobile::{self, DROP_HINT};
 use crate::plugins::{Kind, PLUGIN_DIR, Plugins, Stroke};
 use crate::scripting::{Host, Script, Status};
@@ -713,6 +713,7 @@ impl App {
             // Copy this frame out if a screenshot or the recording wants it,
             // and pass on whichever earlier ones have finished copying.
             let wanted = self.capture.plan(now);
+            state.renderer.set_heat_view(self.input.controls.heat);
             let captured = state.render(
                 paint_jobs,
                 full_output.textures_delta,
@@ -881,6 +882,8 @@ impl App {
             KeyCode::KeyZ => self.zoom_at(ZOOM_STEP, self.input.cursor),
             KeyCode::KeyX => self.zoom_at(1.0 / ZOOM_STEP, self.input.cursor),
             KeyCode::KeyF => c.view.reset(),
+            // Colour the world by temperature instead of material.
+            KeyCode::KeyH => c.heat = !c.heat,
             _ => {}
         }
     }
@@ -895,7 +898,14 @@ impl App {
         let c = &self.input.controls;
         let (world, seed) = (c.world, c.seed_value());
         match self.plugins.generate(world, seed) {
-            Ok(cells) => state.sim.load(&cells),
+            Ok(cells) => {
+                // The world's own climate, before the cells go in, so they
+                // start at it.
+                state
+                    .sim
+                    .set_ambient(self.plugins.world_ambient(world).unwrap_or(AMBIENT));
+                state.sim.load(&cells);
+            }
             Err(err) => {
                 log::error!("world failed: {err}");
                 self.status = err;

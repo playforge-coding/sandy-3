@@ -131,6 +131,9 @@ pub struct Controls {
     /// The zoom, and which part of the world the window shows. The wheel,
     /// a pinch and the keys move it as the panel's slider does.
     pub view: Camera,
+    /// Whether the world is drawn by temperature rather than by material:
+    /// cold blue through to white hot, over everything, air included.
+    pub heat: bool,
 }
 
 impl Default for Controls {
@@ -148,6 +151,7 @@ impl Default for Controls {
             screenshot_format: ImageFormat::default(),
             recording_format: AnimationFormat::default(),
             view: Camera::default(),
+            heat: false,
         }
     }
 }
@@ -382,6 +386,9 @@ pub fn draw(
         {
             c.view.reset();
         }
+        // The heat view: the same world coloured by temperature, for seeing
+        // what a torch or a lava pool is doing to the rock around it.
+        ui.checkbox(&mut c.heat, "Show heat");
 
         // The world: which landscape, from which seed. Picking another
         // landscape builds it there and then, so the change can be seen

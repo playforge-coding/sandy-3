@@ -21,9 +21,9 @@
 // over at the surface as it dries.
 //
 // In real life Glauber's salt is mostly grown by cooling a hot solution, and
-// it melts back into its own water at 32°C. There is no temperature in the
-// world yet, so here a crystal only starts from a grain or at the surface,
-// and only fire and lava take it apart again.
+// it melts back into its own water at 32°C. Here a crystal starts from a
+// grain or at the surface, and comes apart at that temperature: warm it a
+// little, with the torch or the sun of a hot world, and it falls to powder.
 
 const sulfate = sandy.material({
     name: "Sodium Sulfate",
@@ -106,18 +106,24 @@ for (const solid of [crystal, tip]) {
 // which then spreads along the surface as the rest of it joins on.
 sandy.rule({ actor: solution, trigger: "Empty", product: crystal, look: "above", chance: 20000 });
 
-// Heat drives the water out of the crystals, and they fall to powder.
+// Heat drives the water out of the crystals, and they fall to powder: at
+// once against a flame or lava, and from thirty-two degrees on their own,
+// which is the real melting point.
 for (const solid of [crystal, tip]) {
     for (const hot of ["Fire", "Lava", "Sodium Flame"]) {
         sandy.rule({ actor: solid, trigger: hot, product: sulfate, look: "around", chance: 10 });
     }
+    sandy.rule({ actor: solid, above: 32, product: sulfate, chance: 10 });
 }
 
 // Sodium of any kind turns a flame yellow, as salt does.
 sandy.rule({ actor: "Fire", trigger: sulfate, product: "Sodium Flame", look: "around", chance: 2 });
 
 // Otherwise sulfate water does what water does, as salt water does, and
-// leaves its sulfate behind where it boils.
+// leaves its sulfate behind where it boils, whether against something hot
+// or from heat alone (see salt.js for why the two look different ways).
+sandy.rule({ actor: solution, above: 100, product: sulfate, look: "ortho", chance: 3 });
+sandy.rule({ actor: solution, above: 100, product: "Steam", look: "around", chance: 1 });
 for (const hot of ["Lava", "Fire", "Sodium Flame"]) {
     sandy.rule({ actor: solution, trigger: hot, product: sulfate, look: "ortho", chance: 3 });
     sandy.rule({ actor: solution, trigger: hot, product: "Steam", look: "around", chance: 1 });

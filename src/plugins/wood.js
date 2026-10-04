@@ -17,6 +17,9 @@ sandy.material({
     density: 255,
     mobile: false,
     passable: false,
+    // A poor conductor, so a trunk heats through slowly and a log next to
+    // lava takes a while to reach its kindling point.
+    conduct: 16,
 });
 
 sandy.material({
@@ -26,6 +29,8 @@ sandy.material({
     density: 255,
     mobile: false,
     passable: false,
+    // Thin, so they warm faster than the trunk.
+    conduct: 24,
 });
 
 // Both catch from fire and from lava. The chance is one in how many ticks
@@ -34,3 +39,10 @@ for (const hot of ["Fire", "Lava"]) {
     sandy.rule({ actor: "Wood", trigger: hot, product: "Fire", look: "around", chance: 12 });
     sandy.rule({ actor: "Leaves", trigger: hot, product: "Fire", look: "around", chance: 3 });
 }
+
+// And both catch from heat alone, once they are hot enough: wood at about
+// three hundred degrees, leaves a little sooner. That is how a torch lights
+// a tree, and how a fire jumps a gap to the branch beside it through the
+// hot air between them.
+sandy.rule({ actor: "Wood", above: 300, product: "Fire", chance: 12 });
+sandy.rule({ actor: "Leaves", above: 250, product: "Fire", chance: 3 });

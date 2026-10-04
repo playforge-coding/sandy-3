@@ -21,4 +21,8 @@ pub const INFO: MaterialInfo = MaterialInfo {
     draft: 0,
     tint: false,
     hidden: false,
+    // Earth insulates better than rock.
+    temperature: None,
+    hold: 0,
+    conduct: 32,
 };

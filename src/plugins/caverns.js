@@ -23,6 +23,9 @@ const LAVA_FROM = 0.88;
 
 sandy.world({
     name: "Caverns",
+    // Underground, the air stays cool the year round, and the lava in the
+    // deepest pockets warms the rock about it against that.
+    ambient: 10,
     generate: (w) => {
         const rock = sandy.noise({ seed: w.seed, frequency: 0.012, octaves: 3 });
         const field = rock.grid(w.width, w.height);

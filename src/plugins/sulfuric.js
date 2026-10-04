@@ -29,6 +29,8 @@ const acid = sandy.material({
     spread: 95,
     windborne: false,
     glow: false,
+    // An oil: conducts heat, but not as well as water.
+    conduct: 128,
 });
 
 // Rock next to it dissolves, but far slower than with hydrochloric acid,

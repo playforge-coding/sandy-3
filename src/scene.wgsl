@@ -16,13 +16,19 @@ struct VsOut {
 };
 
 // The world, exactly as the compute kernels left it: material id in the low
-// eight bits, colour jitter in the next eight.
+// eight bits, colour jitter in the next eight, and the temperature in kelvin
+// in the twelve bits from bit seventeen.
 @group(0) @binding(0) var<storage, read> cells: array<u32>;
 // What each material looks like. Eight words per material; word 1 is the flags
 // and word 2 is the packed colour. Same table `movement` reads for densities.
 @group(0) @binding(1) var<storage, read> props: array<u32>;
-// The grid's width and height, then the wind grid's.
-@group(0) @binding(2) var<uniform> world: vec4<u32>;
+// The grid's width and height, then the wind grid's; then whether to colour
+// the world by temperature rather than by material.
+struct World {
+    shape: vec4<u32>,
+    view: vec4<u32>,
+};
+@group(0) @binding(2) var<uniform> world: World;
 // The wind, one velocity per two-by-two block of cells in cells per tick, as
 // the fluid kernels left it. Only read for empty cells, to show where the air
 // is moving.
@@ -49,6 +55,32 @@ const HAZE_MAX: f32 = 0.45;
 // How much of the sky stained air covers at most even when it is still, so a
 // plume of smoke hangs in a veil of its own colour rather than as bare specks.
 const STAIN_MAX: f32 = 0.4;
+
+// The heat view's scale, in kelvin: the coldest and hottest it tells apart,
+// twenty below freezing to a little past lava. Between them it runs through
+// the colours below, from a night blue through the blue of room temperature,
+// the green of hot water, the yellow of kindling, the red of a flame, and
+// out to white at lava.
+const HEAT_COLD: f32 = 253.0;
+const HEAT_HOT: f32 = 1453.0;
+
+fn heat_colour(kelvin: f32) -> vec3<f32> {
+    let t = clamp((kelvin - HEAT_COLD) / (HEAT_HOT - HEAT_COLD), 0.0, 1.0);
+    let night = vec3<f32>(15.0, 20.0, 80.0) / 255.0;
+    let room = vec3<f32>(50.0, 110.0, 190.0) / 255.0;
+    let warm = vec3<f32>(90.0, 200.0, 120.0) / 255.0;
+    let kindling = vec3<f32>(240.0, 200.0, 60.0) / 255.0;
+    let flame = vec3<f32>(230.0, 60.0, 30.0) / 255.0;
+    let white = vec3<f32>(255.0, 240.0, 200.0) / 255.0;
+    // Where each colour sits on the scale: -20, 20, 100, 300, 800 and 1180
+    // degrees.
+    var c = mix(night, room, smoothstep(0.0, 0.033, t));
+    c = mix(c, warm, smoothstep(0.033, 0.1, t));
+    c = mix(c, kindling, smoothstep(0.1, 0.267, t));
+    c = mix(c, flame, smoothstep(0.267, 0.683, t));
+    c = mix(c, white, smoothstep(0.683, 1.0, t));
+    return c;
+}
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
@@ -81,8 +113,8 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_scene(in: VsOut) -> @location(0) vec4<f32> {
-    let width = world.x;
-    let height = world.y;
+    let width = world.shape.x;
+    let height = world.shape.y;
 
     let uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
     let gx = min(u32(uv.x * f32(width)), width - 1u);
@@ -92,6 +124,13 @@ fn fs_scene(in: VsOut) -> @location(0) vec4<f32> {
     let material = cell & 255u;
     let variant = (cell >> 8u) & 255u;
     let row = material * PROPS_STRIDE;
+
+    // The heat view: every cell by its temperature, the air too, and nothing
+    // glows, so the bloom stays out of the way of reading it.
+    if world.view.x != 0u {
+        let kelvin = f32((cell >> 17u) & 4095u);
+        return vec4<f32>(srgb_to_linear(heat_colour(kelvin)), 1.0);
+    }
 
     // Per-cell brightness jitter, frozen when the cell was painted, so a grain
     // keeps its shade as it moves instead of shimmering.
@@ -109,7 +148,7 @@ fn fs_scene(in: VsOut) -> @location(0) vec4<f32> {
     // carries one. The blend is done in sRGB, where the haze colour was
     // chosen, and brought into linear light after.
     if material == 0u {
-        let at = (gy / 2u) * world.z + gx / 2u;
+        let at = (gy / 2u) * world.shape.z + gx / 2u;
         let air = wind[at];
         let speed = length(air);
         var haze = smoothstep(0.0, HAZE_FULL_SPEED, speed) * HAZE_MAX;

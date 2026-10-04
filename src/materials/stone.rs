@@ -19,4 +19,10 @@ pub const INFO: MaterialInfo = MaterialInfo {
     draft: 0,
     tint: false,
     hidden: false,
+    // Rock takes whatever heat it is given and keeps it, and passes it on
+    // about as well as it does in life: a wall next to lava gets hot through
+    // slowly, and stays hot for a while after.
+    temperature: None,
+    hold: 0,
+    conduct: 48,
 };

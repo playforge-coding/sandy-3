@@ -943,10 +943,15 @@ mod tests {
     /// left to itself spreads out across the whole floor in a few seconds,
     /// so a test that needs to drop something into a pool wants one of these.
     fn basin(sim: &mut Simulation, half: i32, depth: i32, material: MaterialId) {
+        basin_at(sim, CX, half, depth, material);
+    }
+
+    /// [`basin`], centred on column `cx` rather than the middle.
+    fn basin_at(sim: &mut Simulation, cx: i32, half: i32, depth: i32, material: MaterialId) {
         let rim = FLOOR - 6;
-        sim.fill(CX - half - 4, rim - depth - 20, CX - half, FLOOR, STONE);
-        sim.fill(CX + half, rim - depth - 20, CX + half + 4, FLOOR, STONE);
-        sim.fill(CX - half + 1, rim - depth, CX + half - 1, rim, material);
+        sim.fill(cx - half - 4, rim - depth - 20, cx - half, FLOOR, STONE);
+        sim.fill(cx + half, rim - depth - 20, cx + half + 4, FLOOR, STONE);
+        sim.fill(cx - half + 1, rim - depth, cx + half - 1, rim, material);
     }
 
     fn run(sim: &mut Simulation, ticks: usize) {
@@ -1915,6 +1920,41 @@ mod tests {
             world.count(sulfate) > 0,
             "the lava should have turned some crystal to powder"
         );
+    }
+
+    #[test]
+    fn lava_into_salt_water_gives_off_hydrogen_chloride() {
+        // Laze: the salt in the sea breaks down where lava meets it, and some
+        // of it comes off as the gas. Fresh water has no chloride in it, so
+        // lava into fresh water gives off none.
+        let registry = with_plugins();
+        let brine = registry.find("Salt Water").unwrap();
+        let gas = registry.find("Hydrogen Chloride").unwrap();
+        let steam = registry.find("Steam").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        basin(&mut sim, 50, 30, brine);
+        basin_at(&mut sim, CX + 600, 50, 30, WATER);
+        run(&mut sim, 20);
+        sim.paint_disk(CX, FLOOR - 76, 10, LAVA);
+        sim.paint_disk(CX + 600, FLOOR - 76, 10, LAVA);
+        run(&mut sim, 30);
+
+        let world = snapshot(&sim);
+        let near = |x0: i32, material: MaterialId| {
+            ((x0 - 100) as u32..(x0 + 100) as u32)
+                .flat_map(|x| (0..GRID_H).map(move |y| (x, y)))
+                .filter(|&(x, y)| world.at(x, y) == material)
+                .count()
+        };
+        assert!(
+            near(CX, steam) > 0,
+            "the sea should boil where the lava hits it"
+        );
+        assert!(near(CX, gas) > 0, "and give off hydrogen chloride");
+        assert!(near(CX + 600, steam) > 0, "fresh water should boil too");
+        assert_eq!(near(CX + 600, gas), 0, "but give off none of the gas");
     }
 
     #[test]

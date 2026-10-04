@@ -6,7 +6,10 @@
 // already taken up its salt takes no more, so a heap of salt in a small pool
 // stops dissolving once the pool is full. Boiled off by fire or lava, salt
 // water leaves its salt behind as a crust; the steam it gives off is fresh
-// and rains down as fresh water.
+// and rains down as fresh water. Where lava runs into the sea, some of the
+// salt breaks down in the heat and steam and comes off as hydrogen chloride,
+// as it does where lava flows meet the sea in Hawaii. The plume there is
+// called laze, and the rain under it is acid.
 //
 // Concentrated sulfuric acid on salt is the textbook way to make hydrogen
 // chloride: the acid swaps itself in for the chlorine, which comes off as
@@ -88,6 +91,16 @@ sandy.rule({ actor: flame, trigger: "Empty", product: "Empty", look: "around", c
 // with the salt left over wherever it boils. Where it boils against the heat
 // some of it leaves a grain of salt and the rest goes off as steam, about
 // one to three, which is close to how much salt water can hold.
+//
+// Where lava comes down on top of it, about one in ten goes off as
+// hydrogen chloride instead. That is the sea's surface where a flow runs in,
+// which is where the gas comes from in real life too. It looks only above,
+// since a second rule for the same pair looking the same way would replace
+// the salt one below, and goes first so that it takes its share. The gas
+// settles back onto the sea and dissolves, which makes a little acid that
+// thins out again (see hydrogenchloride.js and below), so a plume of it
+// rains acid on the water round a lava flow without the sea turning to acid.
+sandy.rule({ actor: brine, trigger: "Lava", product: "Hydrogen Chloride", look: "above", chance: 10 });
 for (const hot of ["Lava", "Fire", flame]) {
     sandy.rule({ actor: brine, trigger: hot, product: salt, look: "ortho", chance: 3 });
     sandy.rule({ actor: brine, trigger: hot, product: "Steam", look: "around", chance: 1 });

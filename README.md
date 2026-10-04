@@ -28,7 +28,7 @@ Painted from the on-screen picker, or with the number keys:
 |----------|--------------|-------|
 | **Sand** | powder, falls and piles | leans in a breeze; a gust lifts it off the ground and carries it |
 | **Stone** | solid, immovable | |
-| **Water** | liquid, runny | finds its level fast; boils to steam at 100°C, on fire or lava or under the torch, quenching the lava to black sand; spits into steam with sulfuric acid, and thins hydrochloric acid out into more of itself; soaks up hydrogen chloride and turns to hydrochloric acid; dissolves salt into salt water |
+| **Water** | liquid, runny | finds its level fast; boils to steam at 100°C, on fire or lava or under the torch, quenching the lava to black sand; spits into steam with sulfuric acid, and thins hydrochloric acid out into more of itself; soaks up hydrogen chloride and turns to hydrochloric acid; dissolves salt into salt water; freezes to ice below 0°C; takes up sulfur dioxide and turns to sulfurous acid |
 | **Lava** | liquid, very thick | heaps into a mound and oozes rather than runs; glows; a source of heat at 1100°C that warms the rock around it; quenched to black sand by water or hydrochloric acid, which skins a pool over and sinks under a flow that reaches the sea; crusts over to stone under sulfuric acid |
 | **Soil** | solid, immovable | terrain; a hillside of it holds its shape |
 | **Hydrochloric Acid** | liquid, runny | a little thicker than water and heavier, so it sinks to the bottom of a pond, thinning into it as it goes; eats through stone and soil fast, fizzing as it does; boils off on lava or fire, quenching the lava as water does, and puts fire out; leaves wood alone; gives up its gas where it touches sulfuric acid |
@@ -41,13 +41,24 @@ Painted from the on-screen picker, or with the number keys:
 | **Black Sand** | powder, falls and piles | the glassy grit lava shatters into where water quenches it; as heavy as sand |
 | **Char** | solid, immovable | what sulfuric acid leaves of wood and leaves, standing where they stood; acid lying on it soaks in; burns, slower than wood and with no smoke |
 | **Hydrogen Chloride** | gas, sinks slowly | given off where the two acids meet, bubbling up out of the hydrochloric acid, and where lava runs into salt water; heavier than air, so it settles like a fog, drifts on the breeze, then creeps along the ground and pools in hollows; stains the air a pale mist; dissolves into water, turning it to acid |
-| **Salt** | powder, falls and piles | white, a little lighter than sand, and blown about like it; dissolves in water; gives off hydrogen chloride under sulfuric acid, which leaves sodium sulfate behind; turns a flame yellow and slowly goes up in it |
-| **Salt Water** | liquid, runny | what water becomes with salt in it; heavier than fresh water, so it sinks under it in a layer; boils off on fire or lava like water, leaving a crust of salt; lava running into it gives off a little hydrogen chloride with the steam, as it does in real life; the Ocean is made of it |
+| **Salt** | powder, falls and piles | white, a little lighter than sand, and blown about like it; dissolves in water; gives off hydrogen chloride under sulfuric acid, which leaves sodium sulfate behind; turns a flame yellow and slowly goes up in it; melts ice and snow into salt water at -21°C; melts into glass with sand |
+| **Salt Water** | liquid, runny | what water becomes with salt in it; heavier than fresh water, so it sinks under it in a layer; boils off on fire or lava like water, leaving a crust of salt; lava running into it gives off a little hydrogen chloride with the steam, as it does in real life; the Ocean is made of it; freezes only below -21°C |
 | **Sodium Sulfate** | powder, falls and piles | chalky white; what sulfuric acid leaves of salt; dissolves in water into sulfate water; a grain of it in sulfate water starts a crystal; turns a flame yellow |
 | **Sulfate Water** | liquid, runny | heavier than salt water, so it lies under it; grows Glauber's salt off any grain of sodium sulfate in it, and slowly crusts over where it is open to the air; otherwise water, boiling off to leave sodium sulfate |
 | **Glauber's Salt** | solid, immovable | clear, glassy crystals that grow up out of sulfate water in needles, now and then branching into a sheaf; above 32°C the water comes out of them and they fall back to powder |
+| **Ice** | solid, immovable | water frozen below 0°C; melts back slowly, from the outside in, holding at 0°C while it does; salt melts it into salt water far colder than the ice was |
+| **Snow** | powder, falls and piles | light enough to float on water, and blown about; melts from the top of a drift down; a deep drift slowly packs into ice |
+| **Dry Ice** | powder, falls and piles | frozen carbon dioxide, held at -78°C, so it chills whatever is against it and freezes water around it; boils off into the gas, slowly in air, faster in water, and in a rush against a flame or under the torch |
+| **Carbon Dioxide** | gas, sinks slowly | heavier than air, so it settles and pools like hydrogen chloride; shows as a white mist; puts out any flame it touches |
+| **Oil** | liquid, runny | floats on water; catches from a flame or on its own at 260°C and burns across the surface with black smoke, eating down into the pool; water poured on sinks through it, and the last film on a pond is left unburnt; carbon dioxide smothers it |
+| **Sulfur** | powder, falls and piles | yellow; melts at 115°C; catches from a flame or on its own at 232°C and burns as a red pool under a blue flame, giving off sulfur dioxide |
+| **Molten Sulfur** | liquid, runny | orange; sets back into powder as it cools under 110°C; burns as the powder does |
+| **Sulfur Dioxide** | gas, sinks slowly | what burning sulfur gives off; about twice as heavy as air, so it pools on the ground; stains the air a faint yellow; dissolves into water as sulfurous acid |
+| **Sulfurous Acid** | liquid, runny | a weak acid, what water becomes with sulfur dioxide in it; eats stone and soil slowly; gives its gas back up when it boils |
+| **Molten Glass** | liquid, thicker than lava | what sand melts into, at 900°C with salt or sodium sulfate in it, or 1700°C on its own; glows; sets into glass below 600°C |
+| **Glass** | solid, immovable | pale and clear; melts again above 900°C |
 
-The last fifteen come from the built-in plugins (see [Plugins](#plugins)), and
+The last twenty-six come from the built-in plugins (see [Plugins](#plugins)), and
 that is the order the picker lists them in after the five above.
 
 Fire and steam are ordinary tiles that rise instead of fall, being lighter
@@ -76,10 +87,23 @@ by cooling a hot solution, and melt again at 32°C. Here they grow from a
 grain or a dried crust, and come apart at that temperature: hold the torch
 near them, or grow them in the desert, and they fall back to powder.
 
-Hydrogen chloride is the one gas that sinks. It is heavier than the air, but
-only a little, so rather than falling like sand it settles slowly, riding any
-breeze on the way down, and once it is down it spreads out along the ground
-and fills whatever low places it finds.
+Hydrogen chloride, carbon dioxide and sulfur dioxide are the gases that
+sink. They are heavier than the air, but only a little, so rather than
+falling like sand they settle slowly, riding any breeze on the way down, and
+once they are down they spread out along the ground and fill whatever low
+places they find. A cloud of carbon dioxide rolling into a hollow puts out
+whatever is burning there.
+
+Oil and sulfur burn differently from wood. A flame is a gas, so one made in
+a pool of liquid floats straight off it and leaves nothing hot behind. So
+each has a burning form of its own, kept out of the picker, that stays in
+the pool, holds itself hot, and gives off flames from the top until it is
+used up. It only burns where it is open to the air, so a fire runs across
+the surface and eats down from there, and burning oil or sulfur that is
+covered over goes out. Oil next to the flames warms and gives off vapour
+first, which is another hidden form, and only that catches. Sulfur's flame
+is a dim blue, and what it leaves in the air is sulfur dioxide, which a pond
+takes up as acid.
 
 ## Temperature
 
@@ -103,6 +127,10 @@ degrees and leaves a little sooner, which is how a fire jumps a gap to the
 next branch through the hot air between. Glauber's salt melts at thirty-two.
 Steam holds itself at a hundred and never cools far on its own, but chilled
 well below that, which the Frost tool does, it condenses and rains out.
+Water freezes below nought, so the Frost tool skins a pond over from the top,
+and salt water only below -21. Sulfur melts at 115 and catches at 232, oil
+catches at 260, and sand melts into glass at 900 with salt or sodium sulfate
+in it and 1700 without, which only the torch reaches.
 The old contact rules are still there, so a flame against water boils it
 the instant it touches, as it always did; the heat does the same job a
 tick later, and reaches where a touch cannot.
@@ -121,6 +149,19 @@ up by a number of their own, as they did before, rather than by their
 temperature, and heat in the air does not blow along with the wind. Nothing
 has a heat capacity either, so a drop of water warms as fast as a grain of
 sand. Those can follow.
+
+There is no latent heat either, the heat it takes to melt something without
+warming it, which is what keeps an ice cube at nought in a warm drink until
+it is gone. Ice and snow fake it. Warmed past nought, each turns into a
+thawing form of itself that looks the same, kept out of the picker, which
+pulls itself back to nought every tick, soaking up the heat that comes in,
+and only melts now and then while it is being pushed above that, and only
+where it is open to the air or wet. So a block of ice melts from the outside
+in over twenty seconds or so in warm air, and in a moment against lava. Dry
+ice is held at -78 the same way lava is held at 1100, only less firmly, so
+enough heat pushes it past and it boils off. The cold of salt melting ice is
+faked too: the salt water it makes comes away at -21, the coldest salt water
+can be, which is the freezing mixture an ice cream maker uses.
 
 ## Brushes and tools
 
@@ -317,7 +358,7 @@ signing identity to go anywhere, so it is not released here.
 A plugin is one JavaScript file. Drop it on the window and it loads on the
 spot. Leave it in a `plugins` folder in the directory the game is run from
 (on a phone, the app's own folder; see [On a phone](#on-a-phone)) and it
-loads at startup. Seventeen are built into the binary and always there,
+loads at startup. Twenty-two are built into the binary and always there,
 from [`src/plugins/`](src/plugins/): `hydrochloric.js` and `sulfuric.js`
 add the two acids, `fire.js` and `steam.js` add fire and steam, `wood.js` adds
 wood and leaves and the rules that make them burn, `smoke.js` adds what they
@@ -325,7 +366,10 @@ give off as they do, `blacksand.js` adds what lava becomes where water
 quenches it, `char.js` adds what sulfuric acid leaves of wood,
 `hydrogenchloride.js` adds the gas the two acids give off, `salt.js` adds
 salt, salt water and the yellow flame, `sulfate.js` adds sodium sulfate and
-the crystals it grows, `disk.js` is
+the crystals it grows, `ice.js` adds ice and snow and what salt does to them,
+`dryice.js` adds dry ice and carbon dioxide, `oil.js` adds oil and the way it
+burns, `sulfur.js` adds sulfur, its gas and the acid that makes, `glass.js`
+adds glass and the glass melt, `disk.js` is
 the plain brush,
 `spray.js` a brush that sprinkles grains, `fan.js` a tool that blows an
 updraft, `torch.js` a tool that heats and one that cools, `worlds.js` the four landscapes and
@@ -650,6 +694,11 @@ src/
 │   ├── hydrogenchloride.js  a gas that sinks, and the rules that make and dissolve it
 │   ├── salt.js       a powder, the salt water it makes, and a yellow flame
 │   ├── sulfate.js    a powder, its solution, and the crystals that grow from it
+│   ├── ice.js        ice and snow, how they thaw, and salt melting them
+│   ├── dryice.js     a solid held cold, and the gas it boils off into
+│   ├── oil.js        a liquid that floats on water, and how a pool of it burns
+│   ├── sulfur.js     a powder that melts and burns blue, its gas, and the acid
+│   ├── glass.js      sand melted with sodium, and what it sets into
 │   ├── disk.js       the plain brush
 │   ├── spray.js      a brush
 │   ├── fan.js        a tool

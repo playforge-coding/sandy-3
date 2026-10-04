@@ -2330,6 +2330,379 @@ mod tests {
         assert_eq!(near(CX + 600, gas), 0, "but give off none of the gas");
     }
 
+    /// How many cells of `material` lie within `half` columns either side of
+    /// `x0`, top to bottom.
+    fn near(world: &World, x0: i32, half: i32, material: MaterialId) -> usize {
+        ((x0 - half) as u32..=(x0 + half) as u32)
+            .flat_map(|x| (0..GRID_H).map(move |y| (x, y)))
+            .filter(|&(x, y)| world.at(x, y) == material)
+            .count()
+    }
+
+    #[test]
+    fn ice_melts_slowly_and_from_the_outside_in() {
+        // Thawing ice holds itself at 0°C, soaking up the heat that comes
+        // in, and only melts where it is open to the air or wet, so a block
+        // in warm air takes a while and keeps a solid middle until late.
+        let registry = with_plugins();
+        let ice = registry.find("Ice").unwrap();
+        let thawing = registry.find("Thawing Ice").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        sim.fill(CX - 10, FLOOR - 26, CX + 10, FLOOR - 6, ice);
+        let block = snapshot(&sim).count(ice);
+        let solid = |world: &World| world.count(ice) + world.count(thawing);
+
+        run(&mut sim, 60);
+        let world = snapshot(&sim);
+        assert!(
+            solid(&world) * 10 > block * 8,
+            "a second in, most of the block should still be solid: {} of {block}",
+            solid(&world)
+        );
+
+        run(&mut sim, 240);
+        let world = snapshot(&sim);
+        assert!(
+            world.count(WATER) > 0,
+            "by five seconds it has started to run"
+        );
+        assert!(
+            [ice, thawing].contains(&world.at(CX as u32, (FLOOR - 16) as u32)),
+            "but the middle of the block is still solid"
+        );
+
+        run(&mut sim, 2100);
+        let world = snapshot(&sim);
+        assert!(
+            solid(&world) * 20 < block,
+            "and in the end it melts: {} of {block} left",
+            solid(&world)
+        );
+    }
+
+    #[test]
+    fn water_freezes_under_the_frost_and_salt_melts_ice_far_below_freezing() {
+        let registry = with_plugins();
+        let ice = registry.find("Ice").unwrap();
+        let thawing = registry.find("Thawing Ice").unwrap();
+        let salt = registry.find("Salt").unwrap();
+        let brine = registry.find("Salt Water").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        basin(&mut sim, 40, 10, WATER);
+        sim.fill(CX + 390, FLOOR - 16, CX + 410, FLOOR - 6, ice);
+        run(&mut sim, 20);
+        assert_eq!(
+            near(&snapshot(&sim), CX, 40, ice),
+            0,
+            "nothing freezes at room temperature"
+        );
+
+        for _ in 0..10 {
+            sim.heat_disk(CX, FLOOR - 11, 40, -60.0);
+            run(&mut sim, 1);
+        }
+        run(&mut sim, 30);
+        let world = snapshot(&sim);
+        assert!(
+            near(&world, CX, 40, ice) > 100,
+            "the chilled pond should have frozen"
+        );
+
+        // Salt on the slab melts it into salt water colder than the ice was.
+        // It is coldest while the salt is still going in, and warms from
+        // there once it has all dissolved.
+        sim.paint_disk(CX + 400, FLOOR - 22, 4, salt);
+        run(&mut sim, 10);
+        let world = snapshot(&sim);
+        let coldest = (CX + 380..=CX + 420)
+            .flat_map(|x| (FLOOR - 30..FLOOR).map(move |y| (x, y)))
+            .map(|(x, y)| world.degrees(x, y))
+            .fold(f32::MAX, f32::min);
+        assert!(
+            coldest < -15.0,
+            "the salt should pull the temperature well below freezing: {coldest}"
+        );
+        run(&mut sim, 50);
+        let world = snapshot(&sim);
+        assert!(
+            near(&world, CX + 400, 30, brine) > 20,
+            "melting the ice into salt water"
+        );
+        assert!(
+            near(&world, CX + 400, 30, ice) + near(&world, CX + 400, 30, thawing) < 21 * 11,
+            "eating into the slab"
+        );
+    }
+
+    #[test]
+    fn snow_keeps_in_the_cold_and_melts_in_the_warm() {
+        let registry = with_plugins();
+        let snow = registry.find("Snow").unwrap();
+        let wet = registry.find("Wet Snow").unwrap();
+        let ice = registry.find("Ice").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let heap = |sim: &mut Simulation| {
+            sim.clear();
+            floor(sim, STONE);
+            sim.paint_disk(CX, FLOOR - 18, 12, snow);
+            snapshot(sim).count(snow)
+        };
+
+        sim.set_ambient(-10.0);
+        let painted = heap(&mut sim);
+        run(&mut sim, 600);
+        let world = snapshot(&sim);
+        // Some of the bottom of it has packed into ice, but none has gone.
+        let kept = world.count(snow) + world.count(ice);
+        assert!(
+            kept * 10 > painted * 9,
+            "a drift keeps in a cold world: {kept} of {painted}"
+        );
+        assert_eq!(world.count(WATER), 0, "and nothing melts");
+
+        sim.set_ambient(20.0);
+        let painted = heap(&mut sim);
+        run(&mut sim, 60);
+        let world = snapshot(&sim);
+        assert!(
+            (world.count(snow) + world.count(wet)) * 10 > painted * 8,
+            "in a warm one it does not melt at once"
+        );
+        run(&mut sim, 1140);
+        let world = snapshot(&sim);
+        assert!(
+            (world.count(snow) + world.count(wet)) * 2 < painted,
+            "but it does melt"
+        );
+        assert!(world.count(WATER) > painted / 2, "into water");
+    }
+
+    #[test]
+    fn dry_ice_chills_and_boils_off_into_a_gas_that_sinks_and_smothers_fire() {
+        let registry = with_plugins();
+        let dryice = registry.find("Dry Ice").unwrap();
+        let gas = registry.find("Carbon Dioxide").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        sim.paint_disk(CX, FLOOR - 12, 6, dryice);
+        let painted = snapshot(&sim).count(dryice);
+        run(&mut sim, 30);
+        let world = snapshot(&sim);
+        let low = world.lowest(dryice).unwrap() as i32;
+        let chilled = world.degrees(CX, low);
+        assert!(chilled < -70.0, "dry ice holds itself at -78°C: {chilled}");
+
+        run(&mut sim, 300);
+        let world = snapshot(&sim);
+        assert!(world.count(dryice) < painted, "it boils off");
+        assert!(world.count(gas) > 0, "into carbon dioxide");
+        let row = mean_row(&world, gas).unwrap();
+        assert!(
+            row > (FLOOR - 30) as u32,
+            "which sinks and lies along the ground, but sits around row {row}"
+        );
+
+        // A flame painted into a cloud of it goes out from the edge in, a
+        // ring a tick, where one in the open air takes half a second or so.
+        let fire = registry.find("Fire").unwrap();
+        sim.clear();
+        sim.fill(CX - 40, 600, CX + 40, 680, gas);
+        sim.paint_disk(CX, 640, 10, fire);
+        sim.paint_disk(CX + 400, 640, 10, fire);
+        run(&mut sim, 15);
+        let world = snapshot(&sim);
+        assert!(
+            near(&world, CX, 60, fire) * 4 < near(&world, CX + 400, 60, fire),
+            "the gas should put the fire out: {} flames left in it to {} in the open",
+            near(&world, CX, 60, fire),
+            near(&world, CX + 400, 60, fire)
+        );
+    }
+
+    #[test]
+    fn oil_floats_and_burns_on_water_and_carbon_dioxide_smothers_it() {
+        let registry = with_plugins();
+        let oil = registry.find("Oil").unwrap();
+        let burning = registry.find("Burning Oil").unwrap();
+        let gas = registry.find("Carbon Dioxide").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        // Two pools, each water poured over oil, so the oil has to rise.
+        let (left, right) = (CX - 300, CX + 300);
+        for cx in [left, right] {
+            basin_at(&mut sim, cx, 40, 6, oil);
+            sim.fill(cx - 39, FLOOR - 24, cx + 39, FLOOR - 13, WATER);
+        }
+        run(&mut sim, 120);
+        let world = snapshot(&sim);
+        let (oil_row, water_row) = (
+            mean_row(&world, oil).unwrap(),
+            mean_row(&world, WATER).unwrap(),
+        );
+        assert!(
+            oil_row + 5 < water_row,
+            "the oil should float on the water, but sits around row {oil_row} to its {water_row}"
+        );
+        let pool = near(&world, left, 45, oil);
+
+        // Lit as the torch would light them, by heating the surface past
+        // where oil catches on its own.
+        for cx in [left, right] {
+            let top = (FLOOR - 40..FLOOR)
+                .find(|&y| world.at(cx as u32, y as u32) == oil)
+                .unwrap();
+            sim.heat_disk(cx, top + 1, 5, 400.0);
+        }
+        run(&mut sim, 200);
+        let world = snapshot(&sim);
+        for cx in [left, right] {
+            assert!(
+                near(&world, cx, 45, burning) > 5,
+                "both pools should have caught"
+            );
+        }
+
+        // A blanket of carbon dioxide over the right-hand pool.
+        sim.fill(right - 40, FLOOR - 60, right + 40, FLOOR - 45, gas);
+        run(&mut sim, 1300);
+        let world = snapshot(&sim);
+        let (burnt, smothered) = (near(&world, left, 45, oil), near(&world, right, 45, oil));
+        assert!(
+            burnt * 2 < pool,
+            "the open pool should have burnt down: {burnt} of {pool} left"
+        );
+        assert!(
+            smothered > burnt * 2,
+            "and the smothered one much less: {smothered} left to {burnt}"
+        );
+        assert_eq!(near(&world, right, 45, burning), 0, "and gone out");
+        assert!(
+            near(&world, left, 45, WATER) > 79 * 6,
+            "the water under the fire should still be there"
+        );
+    }
+
+    #[test]
+    fn sulfur_melts_burns_and_its_gas_turns_water_to_acid() {
+        let registry = with_plugins();
+        let sulfur = registry.find("Sulfur").unwrap();
+        let molten = registry.find("Molten Sulfur").unwrap();
+        let burning = registry.find("Burning Sulfur").unwrap();
+        let flame = registry.find("Sulfur Flame").unwrap();
+        let dioxide = registry.find("Sulfur Dioxide").unwrap();
+        let sulfurous = registry.find("Sulfurous Acid").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        // One heap to melt, one to light.
+        sim.paint_disk(CX - 300, FLOOR - 16, 10, sulfur);
+        sim.paint_disk(CX, FLOOR - 16, 10, sulfur);
+        run(&mut sim, 60);
+        let heap = near(&snapshot(&sim), CX, 20, sulfur);
+
+        for _ in 0..3 {
+            sim.heat_disk(CX - 300, FLOOR - 10, 12, 60.0);
+            run(&mut sim, 1);
+        }
+        // The other is lit as the torch would light it, by heating the top
+        // of it past where it catches.
+        let world = snapshot(&sim);
+        let top = (FLOOR - 40..FLOOR)
+            .find(|&y| world.at(CX as u32, y as u32) == sulfur)
+            .unwrap();
+        sim.heat_disk(CX, top + 2, 5, 400.0);
+        run(&mut sim, 30);
+        let world = snapshot(&sim);
+        assert!(
+            near(&world, CX - 300, 30, molten) > 20,
+            "the warmed heap should melt"
+        );
+        assert_eq!(
+            near(&world, CX - 300, 30, burning),
+            0,
+            "but not catch, being nowhere near hot enough"
+        );
+
+        run(&mut sim, 120);
+        let world = snapshot(&sim);
+        assert!(
+            near(&world, CX, 30, burning) + near(&world, CX, 30, flame) > 20,
+            "the lit heap should be burning"
+        );
+
+        run(&mut sim, 900);
+        let world = snapshot(&sim);
+        // Some of the burning sulfur runs off the heap and goes out on the
+        // cold floor, so a little is always left.
+        assert!(
+            near(&world, CX, 30, sulfur) * 2 < heap,
+            "and burn most of the way through"
+        );
+        assert!(world.count(dioxide) > heap / 4, "into sulfur dioxide");
+
+        // The gas settling on a pond turns it to acid.
+        sim.clear();
+        floor(&mut sim, STONE);
+        basin(&mut sim, 40, 15, WATER);
+        run(&mut sim, 20);
+        sim.paint_disk(CX, FLOOR - 60, 15, dioxide);
+        run(&mut sim, 400);
+        assert!(
+            snapshot(&sim).count(sulfurous) > 100,
+            "the water should take the gas up into sulfurous acid"
+        );
+    }
+
+    #[test]
+    fn sand_with_sodium_melts_into_glass_on_lava_and_sets_as_it_cools() {
+        let registry = with_plugins();
+        let salt = registry.find("Salt").unwrap();
+        let molten = registry.find("Molten Glass").unwrap();
+        let glass = registry.find("Glass").unwrap();
+        let (device, queue) = headless();
+        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        // Two pools of lava, one with sand and salt dropped on it in pinches
+        // side by side, the other with sand alone.
+        let (mixed, plain) = (CX - 200, CX + 200);
+        sim.paint_disk(mixed, FLOOR - 10, 14, LAVA);
+        sim.paint_disk(plain, FLOOR - 10, 14, LAVA);
+        run(&mut sim, 60);
+        for dx in (-6..=6).step_by(2) {
+            sim.paint_disk(mixed + dx, FLOOR - 40, 1, SAND);
+            sim.paint_disk(mixed + dx + 1, FLOOR - 40, 1, salt);
+        }
+        sim.paint_disk(plain, FLOOR - 40, 4, SAND);
+        run(&mut sim, 360);
+        let world = snapshot(&sim);
+        assert!(
+            near(&world, mixed, 30, molten) > 5,
+            "sand with salt in it should melt on lava"
+        );
+        assert_eq!(
+            near(&world, plain, 30, molten),
+            0,
+            "sand on its own should not"
+        );
+
+        // A pour of molten glass in the open air sets as it cools.
+        sim.paint_disk(CX + 600, FLOOR - 30, 8, molten);
+        run(&mut sim, 500);
+        let world = snapshot(&sim);
+        assert!(
+            near(&world, CX + 600, 40, glass) > 100,
+            "it sets into glass"
+        );
+        assert_eq!(near(&world, CX + 600, 40, molten), 0, "all of it");
+    }
+
     #[test]
     fn a_material_from_a_script_reaches_the_kernels_through_set_tables() {
         // A plugin material is registered after the world exists, so it only

@@ -156,6 +156,15 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("salt.js", include_str!("plugins/salt.js")),
     // Sulfate retunes a rule of salt's, so salt has to be in first.
     ("sulfate.js", include_str!("plugins/sulfate.js")),
+    // Ice's rules name salt and salt water.
+    ("ice.js", include_str!("plugins/ice.js")),
+    ("dryice.js", include_str!("plugins/dryice.js")),
+    // Oil's rules name smoke.
+    ("oil.js", include_str!("plugins/oil.js")),
+    // Sulfur's rules name ice, carbon dioxide and the waters above.
+    ("sulfur.js", include_str!("plugins/sulfur.js")),
+    // Glass's rules name sodium sulfate.
+    ("glass.js", include_str!("plugins/glass.js")),
     // The torch and the frost name nothing: they only heat and cool.
     ("torch.js", include_str!("plugins/torch.js")),
     // The worlds only name materials when they are generated, so they could
@@ -1836,6 +1845,41 @@ mod tests {
             !registry.materials()[flame as usize].pickable(),
             "which only comes from salt in a fire"
         );
+        let picked = [
+            ("ice.js", "Ice"),
+            ("ice.js", "Snow"),
+            ("dryice.js", "Dry Ice"),
+            ("dryice.js", "Carbon Dioxide"),
+            ("oil.js", "Oil"),
+            ("sulfur.js", "Sulfur"),
+            ("sulfur.js", "Molten Sulfur"),
+            ("sulfur.js", "Sulfur Dioxide"),
+            ("sulfur.js", "Sulfurous Acid"),
+            ("glass.js", "Molten Glass"),
+            ("glass.js", "Glass"),
+        ];
+        for (file, name) in picked {
+            let id = registry
+                .find(name)
+                .unwrap_or_else(|| panic!("{file} adds {name}"));
+            assert!(registry.materials()[id as usize].pickable());
+        }
+        // The in-between states only other materials make.
+        for name in [
+            "Thawing Ice",
+            "Wet Snow",
+            "Cold Salt Water",
+            "Warm Oil",
+            "Burning Oil",
+            "Burning Sulfur",
+            "Sulfur Flame",
+        ] {
+            let id = registry.find(name).unwrap_or_else(|| panic!("{name}"));
+            assert!(
+                !registry.materials()[id as usize].pickable(),
+                "{name} should be kept out of the picker"
+            );
+        }
         let gas = registry
             .find("Hydrogen Chloride")
             .expect("hydrogenchloride.js adds the gas");

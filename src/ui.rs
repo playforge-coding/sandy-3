@@ -52,8 +52,8 @@ pub fn max_radius(width: u32) -> i32 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
     /// A touchscreen: buttons tall enough to land a thumb on, a panel that
-    /// opens folded away so it does not cover a small screen and scrolls
-    /// rather than run off the bottom of one, and no talk of keys.
+    /// opens folded away so it does not cover a small screen, and no talk of
+    /// keys.
     pub touch: bool,
     /// How far below the top of the window the panel opens, in points, to
     /// keep clear of a status bar or a notch.
@@ -244,247 +244,307 @@ pub fn draw(
         worlds,
     } = names;
     let mut actions = Actions::default();
-    let (button_size, action_size) = if layout.touch {
-        (egui::vec2(150.0, 30.0), egui::vec2(90.0, 30.0))
+    // Every button is a cell of the same grid, COLUMNS across, so the panel
+    // is as wide as one row of cells and every section lines up with it.
+    let (cell, text_size) = if layout.touch {
+        (egui::vec2(96.0, 30.0), 13.0)
     } else {
-        (egui::vec2(130.0, 18.0), egui::vec2(78.0, 18.0))
+        (egui::vec2(88.0, 20.0), 12.0)
     };
-    let chosen = Stroke::new(2.0, Color32::WHITE);
 
+    // There are more materials than fit down most screens, so the panel
+    // scrolls rather than running off the bottom of one. This is how tall
+    // it can be, title bar and all: the window less a gap above and below.
+    let room = (ctx.content_rect().height() - layout.top_inset - 16.0).max(120.0);
+    // A window that is not resizable only ever grows from its default
+    // size, so that starts as narrow as can be and as tall as there is
+    // room for. The width then comes from what is in it, and the height
+    // too when everything fits.
     let mut window = egui::Window::new("Sandy")
         .default_pos([8.0, 8.0 + layout.top_inset])
-        .resizable(false);
+        .resizable(false)
+        .default_size([0.0, room])
+        .max_height(room);
     if layout.touch {
         // A phone's screen is small, so the panel opens folded away to its
-        // title and scrolls once open, rather than covering the world or
-        // running off the bottom.
-        let room = ctx.content_rect().height() - layout.top_inset - 24.0;
-        window = window
-            .default_open(false)
-            .vscroll(true)
-            .max_height(room.max(120.0));
+        // title rather than covering the world.
+        window = window.default_open(false);
     }
+    let scroll = egui::ScrollArea::vertical();
     let shown = window.show(ctx, |ui| {
-        if layout.touch {
-            // Room to land a finger on: the sliders and boxes as tall as
-            // the buttons, and a little more air between rows.
+        scroll.show(ui, |ui| {
+            let gap = if layout.touch { 6.0 } else { 4.0 };
             let spacing = ui.spacing_mut();
-            spacing.interact_size.y = button_size.y;
-            spacing.item_spacing.y = 6.0;
-            spacing.slider_width = button_size.x;
-        }
-        ui.label("Material");
-        for (id, info) in registry.materials().iter().enumerate() {
-            if !info.pickable() {
-                continue;
-            }
-            let id = id as MaterialId;
-            // Air is the eraser, and reads better under that name than under
-            // its own.
-            let name = if id == EMPTY { "Eraser" } else { info.name };
-            let fill = to_color32(info.color);
-            let mut button = egui::Button::new(RichText::new(name).color(contrast(fill)))
-                .fill(fill)
-                .min_size(button_size);
-            // Only highlight the chosen material while painting is what a
-            // drag would actually do.
-            if id == c.material && c.tool == Tool::Paint {
-                button = button.stroke(chosen);
-            }
-            if ui.add(button).clicked() {
-                c.material = id;
+            spacing.item_spacing = egui::vec2(gap, gap);
+            spacing.interact_size.y = cell.y;
+            let width = COLUMNS as f32 * cell.x + (COLUMNS - 1) as f32 * gap;
+            // Room for the slider, its number and its name on one line.
+            spacing.slider_width = width - 2.0 * cell.x + 16.0;
+            ui.set_width(width);
+            let half = egui::vec2((width - gap) / 2.0, cell.y);
+
+            heading(ui, "Material");
+            let materials: Vec<(MaterialId, &str, Color32)> = registry
+                .materials()
+                .iter()
+                .enumerate()
+                .filter(|(_, info)| info.pickable())
+                .map(|(id, info)| {
+                    // Air is the eraser, and reads better under that name than
+                    // under its own.
+                    let id = id as MaterialId;
+                    let name = if id == EMPTY { "Eraser" } else { info.name };
+                    (id, name, to_color32(info.color))
+                })
+                .collect();
+            // Only highlight the chosen material while painting is what a drag
+            // would actually do.
+            let choices = materials.iter().map(|&(id, name, fill)| Choice {
+                name,
+                fill: Some(fill),
+                chosen: id == c.material && c.tool == Tool::Paint,
+            });
+            if let Some(index) = grid(ui, choices, cell, text_size) {
+                c.material = materials[index].0;
                 c.tool = Tool::Paint; // picking a material means painting
             }
-        }
 
-        // The brushes go with the materials: one of each is chosen at a
-        // time, and picking either means painting.
-        ui.separator();
-        ui.label("Brush");
-        for (index, name) in brushes.iter().enumerate() {
-            let mut button = egui::Button::new(name).min_size(button_size);
-            if index == c.brush && c.tool == Tool::Paint {
-                button = button.stroke(chosen);
-            }
-            if ui.add(button).clicked() {
+            // The brushes go with the materials: one of each is chosen at a
+            // time, and picking either means painting.
+            heading(ui, "Brush");
+            let choices = brushes.iter().enumerate().map(|(index, name)| Choice {
+                name,
+                fill: None,
+                chosen: index == c.brush && c.tool == Tool::Paint,
+            });
+            if let Some(index) = grid(ui, choices, cell, text_size) {
                 c.brush = index;
                 c.tool = Tool::Paint;
             }
-        }
 
-        ui.separator();
-        ui.label("Tool");
-        let mut wind = egui::Button::new("Wind").min_size(button_size);
-        if c.tool == Tool::Wind {
-            wind = wind.stroke(chosen);
-        }
-        if ui.add(wind).clicked() {
-            c.tool = Tool::Wind;
-        }
-        for (index, name) in tools.iter().enumerate() {
-            let mut button = egui::Button::new(name).min_size(button_size);
-            if c.tool == Tool::Plugin(index) {
-                button = button.stroke(chosen);
+            // Wind first, then whatever the plugins add.
+            heading(ui, "Tool");
+            let wind = std::iter::once(Choice {
+                name: "Wind",
+                fill: None,
+                chosen: c.tool == Tool::Wind,
+            });
+            let choices = wind.chain(tools.iter().enumerate().map(|(index, name)| Choice {
+                name,
+                fill: None,
+                chosen: c.tool == Tool::Plugin(index),
+            }));
+            match grid(ui, choices, cell, text_size) {
+                Some(0) => c.tool = Tool::Wind,
+                Some(index) => c.tool = Tool::Plugin(index - 1),
+                None => {}
             }
-            if ui.add(button).clicked() {
-                c.tool = Tool::Plugin(index);
-            }
-        }
+            let label = match c.tool {
+                Tool::Paint => "Brush size",
+                Tool::Wind => "Gust size",
+                Tool::Plugin(_) => "Size",
+            };
+            ui.add(egui::Slider::new(&mut c.radius, MIN_RADIUS..=c.max_radius).text(label));
 
-        ui.separator();
-        let label = match c.tool {
-            Tool::Paint => "Brush size",
-            Tool::Wind => "Gust size",
-            Tool::Plugin(_) => "Size",
-        };
-        ui.add(egui::Slider::new(&mut c.radius, MIN_RADIUS..=c.max_radius).text(label));
-
-        // Time. The speed slider is logarithmic so that half speed and
-        // double speed sit the same distance either side of one.
-        ui.separator();
-        ui.label("Time");
-        let label = if c.paused { "Resume" } else { "Pause" };
-        if ui
-            .add(egui::Button::new(label).min_size(button_size))
-            .clicked()
-        {
-            c.paused = !c.paused;
-        }
-        actions.step |= ui
-            .add(egui::Button::new("Step one tick").min_size(button_size))
-            .clicked();
-        ui.add(
-            egui::Slider::new(&mut c.speed, MIN_SPEED..=MAX_SPEED)
-                .logarithmic(true)
-                .suffix("x")
-                .text("Speed"),
-        );
-
-        // The view: how far in, about the middle of the window, and a way
-        // back out to the whole world. The slider is logarithmic too, so
-        // doubling is the same distance wherever it starts.
-        ui.separator();
-        ui.label("View");
-        let mut zoom = c.view.zoom();
-        if ui
-            .add(
-                egui::Slider::new(&mut zoom, MIN_ZOOM..=MAX_ZOOM)
+            // Time. The speed slider is logarithmic so that half speed and
+            // double speed sit the same distance either side of one.
+            heading(ui, "Time");
+            ui.horizontal(|ui| {
+                let label = if c.paused { "Resume" } else { "Pause" };
+                if ui.add_sized(half, egui::Button::new(label)).clicked() {
+                    c.paused = !c.paused;
+                }
+                actions.step |= ui
+                    .add_sized(half, egui::Button::new("Step one tick"))
+                    .clicked();
+            });
+            ui.add(
+                egui::Slider::new(&mut c.speed, MIN_SPEED..=MAX_SPEED)
                     .logarithmic(true)
                     .suffix("x")
-                    .text("Zoom"),
-            )
-            .changed()
-        {
-            c.view.set_zoom(zoom);
-        }
-        if ui
-            .add_enabled(
-                !c.view.is_whole(),
-                egui::Button::new("Fit the world").min_size(button_size),
-            )
-            .clicked()
-        {
-            c.view.reset();
-        }
-        // The heat view: the same world coloured by temperature, for seeing
-        // what a torch or a lava pool is doing to the rock around it.
-        ui.checkbox(&mut c.heat, "Show heat");
-
-        // The world: which landscape, from which seed. Picking another
-        // landscape builds it there and then, so the change can be seen
-        // without a second click; so does pressing Enter in the seed box.
-        ui.separator();
-        ui.label("World");
-        if worlds.is_empty() {
-            ui.label(RichText::new("No world plugins loaded.").small().weak());
-        } else {
-            c.world = c.world.min(worlds.len() - 1);
-            let before = c.world;
-            egui::ComboBox::from_id_salt("world")
-                .width(button_size.x)
-                .selected_text(&worlds[c.world])
-                .show_ui(ui, |ui| {
-                    for (index, name) in worlds.iter().enumerate() {
-                        ui.selectable_value(&mut c.world, index, name);
-                    }
-                });
-            actions.generate |= c.world != before;
-        }
-        ui.horizontal(|ui| {
-            ui.label("Seed");
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut c.seed)
-                    .char_limit(MAX_SEED_DIGITS)
-                    .desired_width(button_size.x - 40.0),
+                    .text("Speed"),
             );
-            actions.generate |=
-                response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        });
-        // Digits only, so whatever is in the box parses as a seed.
-        c.seed.retain(|ch| ch.is_ascii_digit());
-        ui.horizontal(|ui| {
-            actions.generate |= ui.button("Generate").clicked();
-            actions.randomize |= ui.button("Random").clicked();
-            actions.clear |= ui.button("Clear").clicked();
-        });
 
-        // Capture: a screenshot of the next frame, or a recording until
-        // the button is pressed again, each in the format beside it. The
-        // recording's format is fixed once it has started, so the box
-        // is greyed out until it stops.
-        ui.separator();
-        ui.label("Capture");
-        ui.horizontal(|ui| {
-            actions.screenshot |= ui
-                .add(egui::Button::new("Screenshot").min_size(action_size))
-                .clicked();
-            egui::ComboBox::from_id_salt("screenshot format")
-                .width(button_size.x - action_size.x - 8.0)
-                .selected_text(c.screenshot_format.name())
-                .show_ui(ui, |ui| {
-                    for format in ImageFormat::ALL {
-                        ui.selectable_value(&mut c.screenshot_format, format, format.name());
-                    }
-                });
-        });
-        ui.horizontal(|ui| {
-            let label = match recording {
-                Some(t) => format!("Stop {:.1} s", t.as_secs_f64()),
-                None => "Record".to_string(),
-            };
-            actions.record |= ui
-                .add(egui::Button::new(label).min_size(action_size))
-                .clicked();
-            ui.add_enabled_ui(recording.is_none(), |ui| {
-                egui::ComboBox::from_id_salt("recording format")
-                    .width(button_size.x - action_size.x - 8.0)
-                    .selected_text(c.recording_format.name())
+            // The view: how far in, about the middle of the window, and a way
+            // back out to the whole world. The slider is logarithmic too, so
+            // doubling is the same distance wherever it starts.
+            heading(ui, "View");
+            let mut zoom = c.view.zoom();
+            if ui
+                .add(
+                    egui::Slider::new(&mut zoom, MIN_ZOOM..=MAX_ZOOM)
+                        .logarithmic(true)
+                        .suffix("x")
+                        .text("Zoom"),
+                )
+                .changed()
+            {
+                c.view.set_zoom(zoom);
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled_ui(!c.view.is_whole(), |ui| {
+                        ui.add_sized(half, egui::Button::new("Fit the world"))
+                    })
+                    .inner
+                    .clicked()
+                {
+                    c.view.reset();
+                }
+                // The heat view: the same world coloured by temperature, for
+                // seeing what a torch or a lava pool is doing to the rock around
+                // it.
+                ui.checkbox(&mut c.heat, "Show heat");
+            });
+
+            // The world: which landscape, from which seed. Picking another
+            // landscape builds it there and then, so the change can be seen
+            // without a second click; so does pressing Enter in the seed box.
+            heading(ui, "World");
+            ui.horizontal(|ui| {
+                if worlds.is_empty() {
+                    ui.label(RichText::new("No world plugins").small().weak());
+                } else {
+                    c.world = c.world.min(worlds.len() - 1);
+                    let before = c.world;
+                    egui::ComboBox::from_id_salt("world")
+                        .width(half.x)
+                        .selected_text(&worlds[c.world])
+                        .show_ui(ui, |ui| {
+                            for (index, name) in worlds.iter().enumerate() {
+                                ui.selectable_value(&mut c.world, index, name);
+                            }
+                        });
+                    actions.generate |= c.world != before;
+                }
+                ui.label("Seed");
+                // Whatever is left of the row.
+                let left = width - ui.min_rect().width() - gap;
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut c.seed)
+                        .char_limit(MAX_SEED_DIGITS)
+                        .desired_width(left.max(cell.x / 2.0)),
+                );
+                actions.generate |=
+                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            });
+            // Digits only, so whatever is in the box parses as a seed.
+            c.seed.retain(|ch| ch.is_ascii_digit());
+            ui.horizontal(|ui| {
+                actions.generate |= ui.add_sized(cell, egui::Button::new("Generate")).clicked();
+                actions.randomize |= ui.add_sized(cell, egui::Button::new("Random")).clicked();
+                actions.clear |= ui.add_sized(cell, egui::Button::new("Clear")).clicked();
+            });
+
+            // Capture: a screenshot of the next frame, or a recording until
+            // the button is pressed again, each in the format beside it. The
+            // recording's format is fixed once it has started, so the box
+            // is greyed out until it stops.
+            heading(ui, "Capture");
+            ui.horizontal(|ui| {
+                actions.screenshot |= ui
+                    .add_sized(half, egui::Button::new("Screenshot"))
+                    .clicked();
+                egui::ComboBox::from_id_salt("screenshot format")
+                    .width(half.x)
+                    .selected_text(c.screenshot_format.name())
                     .show_ui(ui, |ui| {
-                        for format in AnimationFormat::ALL {
-                            ui.selectable_value(&mut c.recording_format, format, format.name());
+                        for format in ImageFormat::ALL {
+                            ui.selectable_value(&mut c.screenshot_format, format, format.name());
                         }
                     });
             });
-        });
+            ui.horizontal(|ui| {
+                let label = match recording {
+                    Some(t) => format!("Stop {:.1} s", t.as_secs_f64()),
+                    None => "Record".to_string(),
+                };
+                actions.record |= ui.add_sized(half, egui::Button::new(label)).clicked();
+                ui.add_enabled_ui(recording.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("recording format")
+                        .width(half.x)
+                        .selected_text(c.recording_format.name())
+                        .show_ui(ui, |ui| {
+                            for format in AnimationFormat::ALL {
+                                ui.selectable_value(&mut c.recording_format, format, format.name());
+                            }
+                        });
+                });
+            });
 
-        ui.separator();
-        let help = if layout.touch {
-            "Drag a finger to draw. Pick Wind and sweep to blow a gust. \
+            // The help is folded away, since it is read once and then only
+            // takes up room. The status line stays out where it can be seen.
+            ui.separator();
+            let help = if layout.touch {
+                "Drag a finger to draw. Pick Wind and sweep to blow a gust. \
                  Pinch to zoom, and drag two fingers to look around."
-        } else {
-            "Hold left mouse to draw. Pick Wind and sweep to blow a gust. \
+            } else {
+                "Hold left mouse to draw. Pick Wind and sweep to blow a gust. \
                  Scroll or pinch to zoom, drag with the right button to look around, \
                  F fits the world again. \
                  Space pauses, . steps a tick, - and = change the speed. \
                  G builds the world again, R from a new seed. \
                  S takes a screenshot, V starts and stops a recording."
-        };
-        ui.label(RichText::new(help).small().weak());
-        ui.label(RichText::new(status).small().weak());
+            };
+            egui::CollapsingHeader::new("Help").show(ui, |ui| {
+                ui.label(RichText::new(help).small().weak());
+            });
+            ui.label(RichText::new(status).small().weak());
+        })
     });
     actions.panel = shown.map(|shown| shown.response.rect);
 
     actions
+}
+
+/// How many cells across the panel's grid is.
+const COLUMNS: usize = 3;
+
+/// One button in a [`grid`]: what it says, the colour it is filled with if
+/// not the usual, and whether it is the one picked.
+struct Choice<'a> {
+    name: &'a str,
+    fill: Option<Color32>,
+    chosen: bool,
+}
+
+/// A section's name, in a little air above it in place of a separator line.
+fn heading(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(2.0);
+    ui.label(RichText::new(text).strong());
+}
+
+/// Lay out `choices` as buttons [`COLUMNS`] to a row, each `cell` in size,
+/// and say which one was clicked, by its position. A name too long for its
+/// cell is cut short and shown whole on hover.
+fn grid<'a>(
+    ui: &mut egui::Ui,
+    choices: impl Iterator<Item = Choice<'a>>,
+    cell: egui::Vec2,
+    text_size: f32,
+) -> Option<usize> {
+    let mut clicked = None;
+    let mut choices = choices.enumerate().peekable();
+    while choices.peek().is_some() {
+        ui.horizontal(|ui| {
+            for (index, choice) in choices.by_ref().take(COLUMNS) {
+                let text = RichText::new(choice.name).size(text_size);
+                let mut button = match choice.fill {
+                    Some(fill) => egui::Button::new(text.color(contrast(fill))).fill(fill),
+                    None => egui::Button::new(text),
+                }
+                .truncate();
+                if choice.chosen {
+                    button = button.stroke(Stroke::new(2.0, Color32::WHITE));
+                }
+                let response = ui.add_sized(cell, button).on_hover_text(choice.name);
+                if response.clicked() {
+                    clicked = Some(index);
+                }
+            }
+        });
+    }
+    clicked
 }
 
 /// A material's swatch colour as an egui [`Color32`].

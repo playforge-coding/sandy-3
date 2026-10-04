@@ -247,6 +247,11 @@ world appears.
 | **H** | colour the world by temperature, or back by material |
 
 The panel drives the same state as the shortcuts, so the two stay in step.
+Its materials, brushes and tools sit three to a row, and a name too long for
+its button is cut short and shown whole when the mouse is over it. The panel
+is never taller than the window: whatever does not fit scrolls, with the
+wheel over the panel or its scroll bar. The help text is folded away under
+Help at the bottom.
 On a touchscreen, a finger draws as the mouse does; a second finger landing
 beside it ends the stroke and starts a pinch, which zooms as the two spread
 and looks around as they move together.
@@ -335,8 +340,8 @@ gust scale with the width, so the largest brush is still a twentieth of the
 world.
 
 The panel opens folded away to its title in the top corner, below the status
-bar; tap it to open it, and it scrolls if it is taller than the screen. Its
-buttons are taller, for a thumb. Two fingers pinch to zoom and drag to look
+bar; tap it to open it, and drag it up and down to scroll. Its buttons are
+taller, for a thumb. Two fingers pinch to zoom and drag to look
 around, as on a map. There is nothing to drop a file on, so a
 plugin goes in the app's `plugins` folder and loads the next time the game
 opens, and captures land in a `captures` folder next to it. On iOS that is

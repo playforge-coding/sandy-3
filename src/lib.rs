@@ -1,26 +1,33 @@
-//! Sandy 3 — a falling-sand world whose physics run on the GPU.
+//! Sandy 3, a falling-sand world whose physics run on the GPU.
 //!
-//! - `materials` — one file per material, plus the tables the kernels read.
-//! - `kernels`   — the simulation, as compute kernels written in Rust.
-//! - `sim`       — the GPU buffers the world lives in, and the order of passes.
-//! - `gpu`       — wgpu setup and the per-frame draw.
-//! - `capture`   — screenshots and recordings, and the files they are written to.
-//! - `plugins`   — JavaScript plugins that add materials, tools and worlds.
-//! - `worldgen`  — the canvas and the noise a world script builds with.
-//! - `scripting` — the control API: a JavaScript script that drives the game.
-//! - `headless`  — running a control script with no window.
-//! - `cli`       — the command line.
-//! - `ui`        — the egui control panel.
-//! - `view`      — the zoom, and which part of the world the window shows.
-//! - `app`       — the window, the input and the event loop.
-//! - `mobile`    — what is different on a phone: the folders, the log, and
-//!   the Android entry point.
+//! - `materials`: one file per material, plus the tables the kernels read.
+//! - `kernels`: the simulation, as compute kernels written in Rust.
+//! - `sim`: the GPU buffers the world lives in, and the order of passes.
+//! - `device`: bringing the GPU up, and picking what the kernels run on.
+//! - `gpu`: the window's surface and the per-frame draw.
+//! - `capture`: screenshots and recordings, and the files they are written to.
+//! - `plugins`: JavaScript plugins that add materials, tools and worlds.
+//! - `worldgen`: the canvas and the noise a world script builds with.
+//! - `scripting`: the control API, a JavaScript script that drives the game.
+//! - `headless`: running a control script with no window.
+//! - `cli`: the command line.
+//! - `ui`: the egui control panel.
+//! - `view`: the zoom, and which part of the world the window shows.
+//! - `app`: the window, the input and the event loop.
+//! - `mobile`: what is different on a phone, which is the folders, the log
+//!   and the Android entry point.
+
+// The GPU is kept in a static (see `device`), and checking that wgpu's types
+// are fit to be shared between threads takes the compiler deeper than the
+// default limit lets it go.
+#![recursion_limit = "256"]
 
 use std::process::ExitCode;
 
 mod app;
 mod capture;
 mod cli;
+mod device;
 mod gpu;
 mod headless;
 mod kernels;

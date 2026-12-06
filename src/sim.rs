@@ -1,21 +1,26 @@
 //! The host side of the simulation: the buffers the world lives in, and the
 //! order the kernels run in.
 //!
-//! There is no copy of the grid in main memory. The world is a storage buffer on
-//! the GPU from the moment it is created, the tick is a handful of compute
-//! dispatches over it, and the renderer reads the same buffer. Nothing is read
-//! back, so nothing here ever has to wait for the GPU.
+//! There is no copy of the grid in main memory. The world is a buffer on the
+//! GPU from the moment it is created, and the tick is a handful of kernel
+//! launches over it. Nothing is read back, so nothing here ever has to wait
+//! for the GPU.
 //!
-//! Almost everything a pipeline needs is read off the kernel type itself rather
-//! than written out again here: [`Stage`] builds its bind group layout from
-//! `BINDINGS` and works out its dispatch size from `WORKGROUP_SIZE`. Adding a
-//! parameter to a kernel in [`crate::kernels`] means adding a buffer to the list
-//! passed to [`Stage::bind`], and nothing else.
+//! Everything goes through a CubeCL [`Client`], which is all this module
+//! knows about what it is running on: the same launches run on Metal, Vulkan,
+//! CUDA or a CPU, whichever [`crate::device`] settled on. A launch is queued
+//! rather than run on the spot, and CubeCL hands the GPU a batch of them at a
+//! time, so a tick costs the host next to nothing.
 
-use unipute::{Access, WgslKernel};
-use wgpu::util::DeviceExt;
+use std::sync::Once;
 
-use crate::kernels::{self, MOVE_PASSES, PRESSURE_SWEEPS};
+use cubecl::bytes::Bytes;
+use cubecl::client::Client;
+use cubecl::prelude::{BufferArg, CubeCount, CubeDim};
+use cubecl::server::Handle;
+
+use crate::device::Gpu;
+use crate::kernels::{self, GROUP_SMALL, GROUP_WIDE, MOVE_PASSES, PRESSURE_SWEEPS};
 use crate::materials::{AMBIENT, MaterialId, Registry};
 
 /// The simulation resolution a desktop runs at, in cells. The renderer
@@ -87,15 +92,8 @@ const _: () = assert!(
     "MOVE_PASSES must be odd so a tick leaves the live world back in `cells`"
 );
 
-/// Bytes in a uniform buffer. Every uniform here is at most a `vec4`, and a
-/// round sixteen keeps them all the same shape.
-const UNIFORM_SIZE: u64 = 16;
-
-/// What every storage buffer here is for. COPY_SRC is there so the tests can
-/// read the world back; nothing in a normal run ever copies out of these.
-const STORAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
-    .union(wgpu::BufferUsages::COPY_DST)
-    .union(wgpu::BufferUsages::COPY_SRC);
+/// Bytes in one number of a field. Every buffer here is `u32` or `f32`.
+const WORD: u64 = 4;
 
 /// Word 7 of every material's props row, in id order: what each rests at and
 /// how it holds and conducts heat. See [`kernels::thermal_word`].
@@ -107,131 +105,80 @@ fn thermal_table(registry: &Registry) -> Vec<u32> {
         .collect()
 }
 
-/// A storage buffer holding one of the tables the kernels read.
-fn table(device: &wgpu::Device, label: &str, words: &[u32]) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(label),
-        contents: bytemuck::cast_slice(words),
-        usage: STORAGE,
-    })
+/// One of the buffers the world lives in: where it is on the GPU, and how
+/// many numbers it holds.
+#[derive(Clone)]
+pub struct Field {
+    handle: Handle,
+    len: usize,
 }
 
-/// One compute kernel, ready to dispatch.
-///
-/// The pipeline and the bind group layout are built from the generated kernel
-/// type, so they cannot drift from the shader.
-struct Stage {
-    pipeline: wgpu::ComputePipeline,
-    layout: wgpu::BindGroupLayout,
-    workgroup: [u32; 3],
-    name: &'static str,
-}
-
-impl Stage {
-    fn new<K: WgslKernel>(device: &wgpu::Device) -> Self {
-        let entries: Vec<_> = K::BINDINGS
-            .iter()
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding: binding.binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: match binding.access {
-                        Access::Uniform => wgpu::BufferBindingType::Uniform,
-                        Access::Read => wgpu::BufferBindingType::Storage { read_only: true },
-                        Access::ReadWrite => wgpu::BufferBindingType::Storage { read_only: false },
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            })
-            .collect();
-
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(K::NAME),
-            entries: &entries,
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(K::NAME),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        // wgpu would otherwise wrap every buffer index in the kernel with a
-        // clamp on the way to the GPU, and every integer division with a
-        // guard, which at millions of cells a tick is real work: about a
-        // twentieth of the tick on an Apple M4. The kernels do their own
-        // bounds checking, so neither is needed. Every cell index is tested
-        // against the width and height or clamped into them, a material id is
-        // masked to eight bits against a props table that always has a row
-        // for every id and one more, a material's rules are a run the props
-        // row points at inside the rules table, and a rule's chance is never
-        // zero. The loop guard is left on: taking it off too cost half as
-        // much again as the whole tick on the same GPU, presumably from what
-        // the Metal compiler then does with the loops.
-        let module = unsafe {
-            device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some(K::NAME),
-                    source: wgpu::ShaderSource::Wgsl(K::WGSL.into()),
-                },
-                wgpu::ShaderRuntimeChecks {
-                    bounds_checks: false,
-                    int_div_checks: false,
-                    ..wgpu::ShaderRuntimeChecks::checked()
-                },
-            )
-        };
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(K::NAME),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some(K::NAME),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        Stage {
-            pipeline,
-            layout,
-            workgroup: K::WORKGROUP_SIZE,
-            name: K::NAME,
+impl Field {
+    /// A buffer of `len` numbers with nothing written to it yet.
+    fn empty(client: &Client, len: usize) -> Self {
+        Field {
+            handle: client.empty(len * WORD as usize),
+            len,
         }
     }
 
-    /// Bind buffers to this stage, in the order the kernel declares them.
-    fn bind(&self, device: &wgpu::Device, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
-        let entries: Vec<_> = buffers
-            .iter()
-            .enumerate()
-            .map(|(i, buffer)| wgpu::BindGroupEntry {
-                binding: i as u32,
-                resource: buffer.as_entire_binding(),
-            })
-            .collect();
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(self.name),
-            layout: &self.layout,
-            entries: &entries,
-        })
+    /// A buffer holding `words`.
+    fn holding(client: &Client, words: Vec<u32>) -> Self {
+        Field {
+            len: words.len(),
+            handle: client.create(Bytes::from_elems(words)),
+        }
     }
 
-    /// Run the stage over `items` work items per axis, rounding up to whole
-    /// workgroups. The kernels all bounds-check, which is what makes the
-    /// rounding safe.
-    fn dispatch(&self, pass: &mut wgpu::ComputePass, group: &wgpu::BindGroup, items: [u32; 3]) {
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, group, &[]);
-        pass.dispatch_workgroups(
-            items[0].div_ceil(self.workgroup[0]),
-            items[1].div_ceil(self.workgroup[1]),
-            items[2].div_ceil(self.workgroup[2]),
-        );
+    /// The buffer, as CubeCL knows it.
+    pub fn handle(&self) -> &Handle {
+        &self.handle
+    }
+
+    /// How many bytes it holds.
+    pub fn bytes(&self) -> u64 {
+        self.len as u64 * WORD
+    }
+
+    /// The buffer as a kernel takes it.
+    fn arg(&self) -> BufferArg {
+        // SAFETY: the length is the one the buffer was made with.
+        unsafe { BufferArg::from_raw_parts(self.handle.clone(), self.len) }
+    }
+
+    /// The `count` numbers from the one at `start`, as a buffer of their
+    /// own to read.
+    fn slice(&self, start: usize, count: usize) -> Handle {
+        debug_assert!(start + count <= self.len);
+        self.handle
+            .clone()
+            .offset_start(start as u64 * WORD)
+            .offset_end((self.len - start - count) as u64 * WORD)
     }
 }
 
+/// The buffers the renderer draws the world from; see
+/// [`Simulation::fields`].
+pub struct Fields {
+    /// The world: one word per cell.
+    pub cells: Field,
+    /// The material table, for the colours.
+    pub props: Field,
+    /// The wind: two `f32` per wind cell, which a shader reads as a `vec2`.
+    pub wind: Field,
+    /// The tint the air carries: four `f32` per wind cell, a `vec4`.
+    pub tint: Field,
+}
+
+/// Enough groups of `side` threads each way to cover `width` by `height`
+/// places, rounding up. The kernels all check their place against the grid,
+/// which is what makes the rounding safe.
+fn groups(width: u32, height: u32, side: u32) -> CubeCount {
+    CubeCount::Static(width.div_ceil(side), height.div_ceil(side), 1)
+}
+
 pub struct Simulation {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    client: Client,
 
     pub width: u32,
     pub height: u32,
@@ -241,63 +188,39 @@ pub struct Simulation {
 
     /// The world. This is the buffer the renderer reads, and it holds the live
     /// grid at every point outside [`Simulation::step`].
-    cells: wgpu::Buffer,
+    cells: Field,
     /// The other half of the pair the passes bounce through. A kernel never
     /// reads and writes the same buffer, which is what lets the whole grid be
     /// stepped at once without the result depending on scheduling order.
-    scratch: wgpu::Buffer,
+    scratch: Field,
     /// What each material is, as [`crate::kernels::props_table`] lays it out.
-    /// Also read by the renderer, for the colours.
-    props: wgpu::Buffer,
+    /// Also read by the renderer, for the colours. It has a row for every
+    /// material there could ever be, so a plugin adding one is a write into
+    /// this buffer rather than a new one.
+    props: Field,
+    /// What reacts with what, as [`crate::kernels::rules_table`] lays it
+    /// out. Its length is the number of rules, so a plugin adding one means
+    /// a new buffer.
+    rules: Field,
     /// The wind: one velocity per wind cell, in grid cells per tick. The wind
     /// tool stamps into it, the fluid kernels move it along each tick, and it
     /// is the live field at every point outside [`Simulation::step`], the way
     /// `cells` is the live grid.
-    wind: wgpu::Buffer,
+    wind: Field,
     /// The wind's other half, for the same reason `scratch` exists.
-    wind_scratch: wgpu::Buffer,
-    /// The colour the air carries, one premultiplied sRGB `vec4<f32>` per
+    wind_scratch: Field,
+    /// The colour the air carries, premultiplied sRGB and a strength per
     /// wind cell: what a plume of smoke stains it with. It rides along with
     /// the wind and bounces through its own pair of buffers the same way.
-    tint: wgpu::Buffer,
-    tint_scratch: wgpu::Buffer,
+    tint: Field,
+    tint_scratch: Field,
     /// The pressure the solve is relaxing towards, kept between ticks so each
     /// tick starts from the last one's answer. The solve works in place, so
     /// there is no other half.
-    pressure: wgpu::Buffer,
-
-    react_world: wgpu::Buffer,
-    move_world: Vec<wgpu::Buffer>,
-    breeze: wgpu::Buffer,
-    paint_world: wgpu::Buffer,
-    paint_brush: wgpu::Buffer,
-    gust_brush: wgpu::Buffer,
-    gust_push: wgpu::Buffer,
-    heat_brush: wgpu::Buffer,
-
-    swirl: Stage,
-    flow: Stage,
-    pressure_step: Stage,
-    project: Stage,
-    react: Stage,
-    movement: Stage,
-    paint: Stage,
-    gust: Stage,
-    heat: Stage,
-
-    swirl_bind: wgpu::BindGroup,
-    flow_bind: wgpu::BindGroup,
-    /// One for each kind of pass the solve makes: the two of a tick's first
-    /// sweep, which measure the divergence as they go and the first of which
-    /// lets some of the old answer go, then the red and the black pass of
-    /// every sweep after that.
-    pressure_bind: [wgpu::BindGroup; 4],
-    project_bind: wgpu::BindGroup,
-    react_bind: wgpu::BindGroup,
-    move_bind: Vec<wgpu::BindGroup>,
-    paint_bind: wgpu::BindGroup,
-    gust_bind: wgpu::BindGroup,
-    heat_bind: wgpu::BindGroup,
+    pressure: Field,
+    /// How much air each wind cell is gaining or losing, measured afresh by
+    /// the first sweep of every tick's solve.
+    divergence: Field,
 
     /// Ticks elapsed. Feeds the kernels' randomness and the prevailing breeze,
     /// so it has to change every tick but never has to mean anything else.
@@ -318,223 +241,157 @@ impl Simulation {
     /// A fresh, empty world of `grid` cells whose kernels read the materials
     /// and rules in `registry`. [`Simulation::set_tables`] swaps those out
     /// later; the size is fixed for the life of the world.
-    pub fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        registry: &Registry,
-        grid: Grid,
-    ) -> Self {
+    pub fn new(gpu: &Gpu, registry: &Registry, grid: Grid) -> Self {
+        let client = gpu.client();
         let Grid { width, height } = grid;
         let (wind_width, wind_height) = grid.wind();
-        let cell_count = grid.cells() as u64;
-        let wind_count = (wind_width * wind_height) as u64;
+        let cell_count = grid.cells();
+        let wind_count = (wind_width * wind_height) as usize;
 
-        let storage = |label, size| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage: STORAGE,
-                mapped_at_creation: false,
-            })
-        };
-        // A zeroed grid is a world full of material zero, which is air, so a
-        // fresh world needs nothing written into it.
-        let cells = storage("cells", cell_count * 4);
-        let scratch = storage("scratch", cell_count * 4);
-        // A `vec2<f32>` per wind cell. Zero is still air, so a fresh field is
-        // calm.
-        let wind = storage("wind", wind_count * 8);
-        let wind_scratch = storage("wind scratch", wind_count * 8);
-        // A `vec4<f32>` per wind cell. Zero is no tint at all.
-        let tint = storage("tint", wind_count * 16);
-        let tint_scratch = storage("tint scratch", wind_count * 16);
-        // One `f32` per wind cell.
-        let pressure = storage("pressure", wind_count * 4);
-        // Measured afresh every tick, so like the rules table it is only ever
-        // held by a bind group.
-        let divergence_field = storage("divergence", wind_count * 4);
-
-        // Sized for every material there could ever be, so a plugin adding one
-        // is a write into this buffer rather than a new one.
-        let props = table(device, "material props", &kernels::props_table(registry));
-        // What reacts with what, as `kernels::rules_table` lays it out. Its
-        // length is the number of rules, so a plugin adding one means a new
-        // buffer and a new `react` bind group; that bind group is the only
-        // thing that holds it, which is why it is not a field. The same goes
-        // for the tools' copy of the world's shape below.
-        let rules = table(device, "reaction rules", &kernels::rules_table(registry));
-
-        let uniform = |label| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: UNIFORM_SIZE,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let react_world = uniform("react world");
-        // One per movement pass. They differ in which pass they are, and all of
-        // them are written before the tick is submitted, so they cannot share a
-        // buffer the way a single-dispatch kernel's uniforms can.
-        let move_world: Vec<_> = (0..MOVE_PASSES)
-            .map(|_| uniform("movement world"))
-            .collect();
-        let breeze = uniform("breeze");
-        let paint_world = uniform("paint world");
-        let paint_brush = uniform("paint brush");
-        let shape = uniform("shape");
-        let weather = uniform("weather");
-        let gust_brush = uniform("gust brush");
-        let gust_push = uniform("gust push");
-        // The heat tool's copy of the world's shape, written once and held
-        // only by its bind group, like the wind tools' `shape`.
-        let heat_world = uniform("heat world");
-        let heat_brush = uniform("heat brush");
-        queue.write_buffer(&heat_world, 0, bytemuck::cast_slice(&[width, height, 0, 0]));
-
-        // The shapes never change, so the kernels that need nothing else share
-        // one copy of them, written once here: the wind grid's, then the
-        // world's. The wind's top speed and decay are constants too.
-        queue.write_buffer(
-            &shape,
-            0,
-            bytemuck::cast_slice(&[wind_width, wind_height, width, height]),
-        );
-        queue.write_buffer(&weather, 0, bytemuck::cast_slice(&kernels::weather()));
-
-        // The four kinds of pass the pressure solve makes, as the kernel takes
-        // them: how much of the last answer to keep, which colour of cell,
-        // and whether to measure the divergence on the way. The first sweep
-        // of a tick measures it and lets some of the old answer go; every
-        // sweep after that keeps the whole of it and reads the divergence back.
-        let step = |label, carry: f32, colour: u32, fresh: bool| {
-            let buffer = uniform(label);
-            queue.write_buffer(
-                &buffer,
-                0,
-                bytemuck::cast_slice(&[carry, colour as f32, fresh as u32 as f32, 0.0]),
-            );
-            buffer
-        };
-        let steps = [
-            step("pressure first red", kernels::PRESSURE_CARRY, 0, true),
-            step("pressure first black", 1.0, 1, true),
-            step("pressure red", 1.0, 0, false),
-            step("pressure black", 1.0, 1, false),
-        ];
-
-        let swirl = Stage::new::<kernels::swirl>(device);
-        let flow = Stage::new::<kernels::flow>(device);
-        let pressure_step = Stage::new::<kernels::pressure>(device);
-        let project = Stage::new::<kernels::project>(device);
-        let react = Stage::new::<kernels::react>(device);
-        let movement = Stage::new::<kernels::movement>(device);
-        let paint = Stage::new::<kernels::paint>(device);
-        let gust = Stage::new::<kernels::gust>(device);
-        let heat = Stage::new::<kernels::heat>(device);
-
-        // The wind goes out through `wind_scratch` in the swirl and comes back
-        // into `wind` in the flow, and the solve and the projection then work
-        // on it in place, so the live field is in the same buffer at the end
-        // of a tick as at the start. The tint takes the same trip.
-        let swirl_bind = swirl.bind(
-            device,
-            &[&wind, &wind_scratch, &shape, &weather, &tint, &tint_scratch],
-        );
-        let flow_bind = flow.bind(
-            device,
-            &[
-                &wind_scratch,
-                &wind,
-                &cells,
-                &props,
-                &shape,
-                &weather,
-                &tint_scratch,
-                &tint,
-            ],
-        );
-        let pressure_bind = steps.each_ref().map(|step| {
-            pressure_step.bind(device, &[&pressure, &divergence_field, &wind, &shape, step])
-        });
-        let project_bind = project.bind(device, &[&wind, &pressure, &cells, &props, &shape]);
-        let react_bind = react.bind(device, &[&cells, &scratch, &rules, &props, &react_world]);
-        // Pass zero picks up what `react` left in `scratch` and puts it back in
-        // `cells`; from there they alternate. With an odd number of passes the
-        // last one lands in `cells` again.
-        let move_bind: Vec<_> = (0..MOVE_PASSES)
-            .map(|i| {
-                let (src, dst) = if i % 2 == 0 {
-                    (&scratch, &cells)
-                } else {
-                    (&cells, &scratch)
-                };
-                movement.bind(device, &[src, dst, &props, &wind, &move_world[i], &breeze])
-            })
-            .collect();
-        let paint_bind = paint.bind(device, &[&cells, &paint_world, &paint_brush]);
-        let gust_bind = gust.bind(device, &[&wind, &shape, &gust_brush, &gust_push, &weather]);
-        let heat_bind = heat.bind(device, &[&cells, &heat_world, &heat_brush]);
-
-        let sim = Simulation {
-            device: device.clone(),
-            queue: queue.clone(),
+        // Each buffer is an allocation of its own rather than a piece of one
+        // of CubeCL's pools. They live as long as the world does and go back
+        // to the driver when it is dropped, and it is what lets the renderer
+        // bind one whole.
+        let sim = client.memory_dedicated_allocation((), |_| Simulation {
             width,
             height,
             wind_width,
             wind_height,
-            cells,
-            scratch,
-            props,
-            wind,
-            wind_scratch,
-            tint,
-            tint_scratch,
-            pressure,
-            react_world,
-            move_world,
-            breeze,
-            paint_world,
-            paint_brush,
-            gust_brush,
-            gust_push,
-            heat_brush,
-            swirl,
-            flow,
-            pressure_step,
-            project,
-            react,
-            movement,
-            paint,
-            gust,
-            heat,
-            swirl_bind,
-            flow_bind,
-            pressure_bind,
-            project_bind,
-            react_bind,
-            move_bind,
-            paint_bind,
-            gust_bind,
-            heat_bind,
+            cells: Field::empty(&client, cell_count),
+            scratch: Field::empty(&client, cell_count),
+            props: Field::holding(&client, kernels::props_table(registry)),
+            rules: Field::holding(&client, kernels::rules_table(registry)),
+            wind: Field::empty(&client, wind_count * 2),
+            wind_scratch: Field::empty(&client, wind_count * 2),
+            tint: Field::empty(&client, wind_count * 4),
+            tint_scratch: Field::empty(&client, wind_count * 4),
+            pressure: Field::empty(&client, wind_count),
+            divergence: Field::empty(&client, wind_count),
             frame: 0,
             seed: 0x9e37_79b9,
             ambient: kernels::kelvin(AMBIENT),
             thermal: thermal_table(registry),
-        };
-        // A zeroed grid would be air at absolute zero, which the air would
-        // take a few seconds to warm; a fresh world is air at the ambient
-        // temperature instead.
+            client: client.clone(),
+        });
+        // A new buffer holds nothing in particular, so the world is made
+        // calm and filled with air at the ambient temperature before anything
+        // reads it. The scratch halves are written by a tick before it reads
+        // them.
+        sim.still();
         sim.fill_air();
+        // The kernels are compiled once for the process, so only the first
+        // world has anything to warm up.
+        static WARMED: Once = Once::new();
+        WARMED.call_once(|| sim.warm_up());
         sim
     }
 
-    /// Put still air at the ambient temperature in every cell. One write of
-    /// the whole grid, which is what a load does anyway.
+    /// Launch every kernel once, so each is compiled now rather than on the
+    /// first tick or in the middle of the first brush stroke, and a kernel
+    /// that does not compile for this GPU stops the game here with the reason
+    /// rather than leaving a world that silently never moves.
+    ///
+    /// None of it changes anything. A tick over a calm world of air is a
+    /// tick in which nothing happens, and the tools are aimed off the edge
+    /// of the world.
+    fn warm_up(&self) {
+        self.launch_tick(0, 0.0);
+        let small = CubeDim::new_2d(GROUP_SMALL, GROUP_SMALL);
+        let (off, one) = (-8, CubeCount::Static(1, 1, 1));
+        // SAFETY: as for `launch_tick`. Every place these are launched over
+        // is off the grid, so nothing is read or written.
+        unsafe {
+            kernels::paint::launch_unchecked(
+                &self.client,
+                one.clone(),
+                small,
+                self.cells.arg(),
+                self.width,
+                self.height,
+                0,
+                0,
+                off,
+                off,
+                0,
+                0,
+            );
+            // A rectangle that ends before it starts has no cells in it.
+            kernels::fill::launch_unchecked(
+                &self.client,
+                one.clone(),
+                small,
+                self.cells.arg(),
+                self.width,
+                0,
+                0,
+                1,
+                1,
+                0,
+                0,
+                0,
+            );
+            kernels::heat::launch_unchecked(
+                &self.client,
+                one.clone(),
+                small,
+                self.cells.arg(),
+                self.width,
+                self.height,
+                off,
+                off,
+                0,
+                0,
+            );
+            kernels::gust::launch_unchecked(
+                &self.client,
+                one,
+                small,
+                self.wind.arg(),
+                self.wind_width,
+                self.wind_height,
+                off,
+                off,
+                0,
+                0.0,
+                0.0,
+            );
+        }
+        let touched = [
+            &self.cells,
+            &self.scratch,
+            &self.wind,
+            &self.wind_scratch,
+            &self.tint,
+            &self.tint_scratch,
+            &self.pressure,
+            &self.divergence,
+        ];
+        if let Err(err) = cubecl::future::block_on(
+            self.client
+                .sync_buffers(touched.into_iter().map(Field::handle)),
+        ) {
+            panic!(
+                "the simulation kernels did not run on {}: {err}",
+                self.client.name()
+            );
+        }
+    }
+
+    /// Put still air at the ambient temperature in every cell.
     fn fill_air(&self) {
-        let words = vec![self.air_word(); (self.width * self.height) as usize];
-        self.queue
-            .write_buffer(&self.cells, 0, bytemuck::cast_slice(&words));
+        // SAFETY: `flood` checks its place against the grid, and `cells`
+        // holds a word for every cell of it.
+        unsafe {
+            kernels::flood::launch_unchecked(
+                &self.client,
+                groups(self.width, self.height, GROUP_WIDE),
+                CubeDim::new_2d(GROUP_WIDE, GROUP_WIDE),
+                self.cells.arg(),
+                self.width,
+                self.height,
+                self.air_word(),
+            );
+        }
     }
 
     /// An empty cell at the ambient temperature.
@@ -568,26 +425,22 @@ impl Simulation {
         self.ambient = kernels::kelvin(celsius);
     }
 
-    /// The world buffer, for the renderer to read.
-    pub fn cells(&self) -> &wgpu::Buffer {
-        &self.cells
+    /// The buffers the renderer draws from: the world, the material table
+    /// for its colours, the wind, and the tint the air carries. None of them
+    /// is ever replaced, so the renderer asks once.
+    pub fn fields(&self) -> Fields {
+        Fields {
+            cells: self.cells.clone(),
+            props: self.props.clone(),
+            wind: self.wind.clone(),
+            tint: self.tint.clone(),
+        }
     }
 
-    /// The material table, for the renderer to look colours up in.
-    pub fn props(&self) -> &wgpu::Buffer {
-        &self.props
-    }
-
-    /// The wind, for the renderer to show where the air is moving. One
-    /// `vec2<f32>` per wind cell, `wind_width` across.
-    pub fn wind(&self) -> &wgpu::Buffer {
-        &self.wind
-    }
-
-    /// The colour the air carries, for the renderer to draw the haze in. One
-    /// premultiplied sRGB `vec4<f32>` per wind cell, laid out like the wind.
-    pub fn tint(&self) -> &wgpu::Buffer {
-        &self.tint
+    /// The client the world's buffers belong to, for the renderer to reach
+    /// them through.
+    pub fn client(&self) -> &Client {
+        &self.client
     }
 
     /// How many ticks the world has run.
@@ -623,24 +476,36 @@ impl Simulation {
     }
 
     /// Fill a rectangle, both corners included and in either order, with
-    /// `material`, clipped to the grid: a floor for a test, or a pool. Each
-    /// row is one write straight into the world buffer, with a grain given
-    /// to each cell as a brush stroke gives one.
+    /// `material`, clipped to the grid: a floor for a test, or a pool. It is
+    /// filled on the GPU, with a grain given to each cell as a brush stroke
+    /// gives one, so nothing is uploaded however big the rectangle.
     pub fn fill(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, material: MaterialId) {
         let (x0, x1) = (x0.min(x1).max(0), x0.max(x1).min(self.width as i32 - 1));
         let (y0, y1) = (y0.min(y1).max(0), y0.max(y1).min(self.height as i32 - 1));
         if x0 > x1 || y0 > y1 {
             return;
         }
+        let (x0, y0, x1, y1) = (x0 as u32, y0 as u32, x1 as u32, y1 as u32);
         let seed = self.next_seed();
         let kelvin = self.painted_kelvin(material);
-        for y in y0..=y1 {
-            let start = y as u32 * self.width + x0 as u32;
-            let words: Vec<u32> = (0..=(x1 - x0) as u32)
-                .map(|dx| Self::cell_word(seed, start + dx, material, kelvin))
-                .collect();
-            self.queue
-                .write_buffer(&self.cells, start as u64 * 4, bytemuck::cast_slice(&words));
+        // SAFETY: the rectangle has just been clipped to the grid, `fill`
+        // writes nothing outside it, and `cells` holds a word for every
+        // cell of the grid.
+        unsafe {
+            kernels::fill::launch_unchecked(
+                &self.client,
+                groups(x1 - x0 + 1, y1 - y0 + 1, GROUP_WIDE),
+                CubeDim::new_2d(GROUP_WIDE, GROUP_WIDE),
+                self.cells.arg(),
+                self.width,
+                seed,
+                kelvin,
+                x0,
+                y0,
+                x1,
+                y1,
+                material as u32,
+            );
         }
     }
 
@@ -648,7 +513,7 @@ impl Simulation {
     /// material in the low byte. This waits for the GPU to catch up, which
     /// nothing in a frame ever does; it is for scripts and tests.
     pub fn read_cells(&self) -> Result<Vec<u32>, String> {
-        self.read_buffer(&self.cells, 0, self.cells.size())
+        self.read(self.cells.handle.clone())
     }
 
     /// One cell, read back: the material in the low byte, or `None` off the
@@ -657,11 +522,8 @@ impl Simulation {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return Ok(None);
         }
-        let index = (y as u32 * self.width + x as u32) as u64;
-        Ok(self
-            .read_buffer(&self.cells, index * 4, 4)?
-            .first()
-            .copied())
+        let index = (y as u32 * self.width + x as u32) as usize;
+        Ok(self.read(self.cells.slice(index, 1))?.first().copied())
     }
 
     /// The wind, read back: one `[x, y]` velocity per wind cell in grid cells
@@ -669,155 +531,193 @@ impl Simulation {
     /// `wind_height` down with one cell over each two-by-two block of the
     /// world.
     pub fn read_wind(&self) -> Result<Vec<[f32; 2]>, String> {
-        self.read_buffer(&self.wind, 0, self.wind.size())
+        self.read(self.wind.handle.clone())
     }
 
     /// The tint the air carries, read back: one premultiplied sRGB
     /// `[r, g, b, strength]` per wind cell, laid out like the wind.
     #[cfg(test)]
     pub fn read_tint(&self) -> Result<Vec<[f32; 4]>, String> {
-        self.read_buffer(&self.tint, 0, self.tint.size())
+        self.read(self.tint.handle.clone())
     }
 
-    /// `size` bytes of one of the buffers from `offset`, read back into main
-    /// memory, blocking until the GPU has caught up.
-    fn read_buffer<T: bytemuck::Pod>(
-        &self,
-        buffer: &wgpu::Buffer,
-        offset: u64,
-        size: u64,
-    ) -> Result<Vec<T>, String> {
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("readback"),
-            });
-        encoder.copy_buffer_to_buffer(buffer, offset, &staging, 0, size);
-        self.queue.submit([encoder.finish()]);
-
-        let (tx, mapped) = std::sync::mpsc::channel();
-        let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|err| format!("waiting for the GPU: {err}"))?;
-        match mapped.try_recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(format!("could not read the world back: {err}")),
-            Err(_) => return Err("the GPU never said the world was ready".to_string()),
-        }
-        let words = {
-            let view = slice
-                .get_mapped_range()
-                .map_err(|err| format!("could not read the world back: {err}"))?;
-            bytemuck::cast_slice(&view).to_vec()
-        };
-        staging.unmap();
-        Ok(words)
+    /// A buffer, or a piece of one, read back into main memory, blocking
+    /// until the GPU has caught up.
+    fn read<T: bytemuck::Pod>(&self, handle: Handle) -> Result<Vec<T>, String> {
+        let bytes = self
+            .client
+            .read_one(handle)
+            .map_err(|err| format!("could not read the world back: {err}"))?;
+        Ok(bytemuck::pod_collect_to_vec(&bytes))
     }
 
     /// Replace the materials and rules the kernels read with those in
     /// `registry`. This is how a plugin's material gets into the world: the
     /// props table is rewritten in place, since it always has a row for every
-    /// possible id, and the rules table is rebuilt at its new length along with
-    /// the one bind group that reads it. Cells already in the world keep their
-    /// ids, so a material that was retuned changes on the spot.
+    /// possible id, and the rules table is made again at its new length.
+    /// Cells already in the world keep their ids, so a material that was
+    /// retuned changes on the spot.
     pub fn set_tables(&mut self, registry: &Registry) {
-        self.queue.write_buffer(
-            &self.props,
-            0,
-            bytemuck::cast_slice(&kernels::props_table(registry)),
+        self.client.write(
+            &self.props.handle,
+            Bytes::from_elems(kernels::props_table(registry)),
         );
         self.thermal = thermal_table(registry);
-        let rules = table(
-            &self.device,
-            "reaction rules",
-            &kernels::rules_table(registry),
-        );
-        self.react_bind = self.react.bind(
-            &self.device,
-            &[
-                &self.cells,
-                &self.scratch,
-                &rules,
-                &self.props,
-                &self.react_world,
-            ],
-        );
+        let client = &self.client;
+        self.rules = client.memory_dedicated_allocation((), |_| {
+            Field::holding(client, kernels::rules_table(registry))
+        });
     }
 
     /// Advance the world by one tick.
-    ///
-    /// One tick is submitted on its own rather than batched with the frame's
-    /// other work. The uniforms carry the tick counter, and a write to a buffer
-    /// lands before the next submission rather than in the middle of one, so two
-    /// ticks in a frame need two submissions to keep their counters apart.
     pub fn step(&mut self) {
         self.frame = self.frame.wrapping_add(1);
-
         // The prevailing breeze eases through a slow sine, swelling, dropping
         // and gently reversing, rather than snapping direction on a timer.
         let breeze = kernels::AMBIENT_MAX * (self.frame as f32 * kernels::AMBIENT_RATE).sin();
-        self.queue
-            .write_buffer(&self.breeze, 0, bytemuck::bytes_of(&breeze));
-        self.queue.write_buffer(
-            &self.react_world,
-            0,
-            bytemuck::cast_slice(&[self.width, self.height, self.frame, self.ambient]),
-        );
-        for (i, buffer) in self.move_world.iter().enumerate() {
-            self.queue.write_buffer(
-                buffer,
-                0,
-                bytemuck::cast_slice(&[self.width, self.height, self.frame, i as u32]),
-            );
-        }
+        self.launch_tick(self.frame, breeze);
+    }
 
-        let whole = [self.width, self.height, 1];
+    /// The launches that make up a tick, in order, for tick number `frame`
+    /// with the prevailing wind at `breeze`.
+    fn launch_tick(&self, frame: u32, breeze: f32) {
+        let client = &self.client;
+        let (width, height) = (self.width, self.height);
+        let (wind_w, wind_h) = (self.wind_width, self.wind_height);
+
+        let wide = CubeDim::new_2d(GROUP_WIDE, GROUP_WIDE);
+        let small = CubeDim::new_2d(GROUP_SMALL, GROUP_SMALL);
+        let whole = groups(width, height, GROUP_WIDE);
         // A block covers two cells each way, and the shifted pass needs one more
         // of them along each axis to reach the far edge.
-        let blocks = [self.width / 2 + 1, self.height / 2 + 1, 1];
-        let air = [self.wind_width, self.wind_height, 1];
+        let blocks = groups(width / 2 + 1, height / 2 + 1, GROUP_SMALL);
+        let air = groups(wind_w, wind_h, GROUP_WIDE);
         // Half a row wide, since each pass of the solve touches every other
         // cell along a row.
-        let half_air = [self.wind_width.div_ceil(2), self.wind_height, 1];
+        let half_air = groups(wind_w.div_ceil(2), wind_h, GROUP_WIDE);
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("tick"),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("tick"),
-                timestamp_writes: None,
-            });
-            // The wind first, so the grid moves in this tick's air.
-            self.swirl.dispatch(&mut pass, &self.swirl_bind, air);
-            self.flow.dispatch(&mut pass, &self.flow_bind, air);
-            // Red then black, the first sweep on its own bind groups since it
-            // is the one that measures the divergence.
-            for i in 0..PRESSURE_SWEEPS * 2 {
-                let group = if i < 2 { i } else { 2 + i % 2 };
-                self.pressure_step
-                    .dispatch(&mut pass, &self.pressure_bind[group], half_air);
+        // SAFETY: the kernels are launched without CubeCL's bounds checks,
+        // which at millions of cells a tick are real work, because they do
+        // their own. Every cell index is tested against the width and height
+        // passed here or clamped into them, and each buffer holds what those
+        // sizes say it does. A material id is masked to eight bits against a
+        // props table that always has a row for every id and one more, a
+        // material's rules are a run the props row points at inside the
+        // rules table, and a rule's chance is never zero.
+        unsafe {
+            // The wind first, so the grid moves in this tick's air. It goes
+            // out through `wind_scratch` in the swirl and comes back into
+            // `wind` in the flow, and the solve and the projection then work
+            // on it in place, so the live field is in the same buffer at the
+            // end of a tick as at the start. The tint takes the same trip.
+            kernels::swirl::launch_unchecked(
+                client,
+                air.clone(),
+                wide,
+                self.wind.arg(),
+                self.wind_scratch.arg(),
+                self.tint.arg(),
+                self.tint_scratch.arg(),
+                wind_w,
+                wind_h,
+            );
+            kernels::flow::launch_unchecked(
+                client,
+                air.clone(),
+                wide,
+                self.wind_scratch.arg(),
+                self.wind.arg(),
+                self.cells.arg(),
+                self.props.arg(),
+                self.tint_scratch.arg(),
+                self.tint.arg(),
+                wind_w,
+                wind_h,
+                width,
+                height,
+            );
+            // Red then black. The first sweep of a tick measures the
+            // divergence as it goes, and its first pass lets some of the old
+            // answer go; every pass after that keeps the whole of it and
+            // reads the divergence back.
+            for pass in 0..PRESSURE_SWEEPS * 2 {
+                let carry = if pass == 0 {
+                    kernels::PRESSURE_CARRY
+                } else {
+                    1.0
+                };
+                kernels::pressure::launch_unchecked(
+                    client,
+                    half_air.clone(),
+                    wide,
+                    self.pressure.arg(),
+                    self.divergence.arg(),
+                    self.wind.arg(),
+                    wind_w,
+                    wind_h,
+                    carry,
+                    pass as u32 % 2,
+                    u32::from(pass < 2),
+                );
             }
-            self.project.dispatch(&mut pass, &self.project_bind, air);
+            kernels::project::launch_unchecked(
+                client,
+                air,
+                wide,
+                self.wind.arg(),
+                self.pressure.arg(),
+                self.cells.arg(),
+                self.props.arg(),
+                wind_w,
+                wind_h,
+                width,
+                height,
+            );
 
-            self.react.dispatch(&mut pass, &self.react_bind, whole);
-            for group in &self.move_bind {
-                self.movement.dispatch(&mut pass, group, blocks);
+            kernels::react::launch_unchecked(
+                client,
+                whole,
+                wide,
+                self.cells.arg(),
+                self.scratch.arg(),
+                self.rules.arg(),
+                self.props.arg(),
+                width,
+                height,
+                frame,
+                self.ambient,
+            );
+            // Pass zero picks up what `react` left in `scratch` and puts it
+            // back in `cells`; from there they alternate. With an odd number
+            // of passes the last one lands in `cells` again.
+            for pass in 0..MOVE_PASSES {
+                let (src, dst) = if pass % 2 == 0 {
+                    (&self.scratch, &self.cells)
+                } else {
+                    (&self.cells, &self.scratch)
+                };
+                kernels::movement::launch_unchecked(
+                    client,
+                    blocks.clone(),
+                    small,
+                    src.arg(),
+                    dst.arg(),
+                    self.props.arg(),
+                    self.wind.arg(),
+                    width,
+                    height,
+                    frame,
+                    pass as u32,
+                    breeze,
+                );
             }
         }
-        self.queue.submit([encoder.finish()]);
+    }
+
+    /// As many groups as cover the square a brush of `radius` does.
+    fn brush_groups(radius: i32) -> CubeCount {
+        let side = radius as u32 * 2 + 1;
+        groups(side, side, GROUP_SMALL)
     }
 
     /// Stamp a filled circle of `material` into the world. Painting
@@ -826,17 +726,24 @@ impl Simulation {
         let radius = radius.max(0);
         let seed = self.next_seed();
         let kelvin = self.painted_kelvin(material);
-        self.queue.write_buffer(
-            &self.paint_world,
-            0,
-            bytemuck::cast_slice(&[self.width, self.height, seed, kelvin]),
-        );
-        self.queue.write_buffer(
-            &self.paint_brush,
-            0,
-            bytemuck::cast_slice(&[cx, cy, radius, material as i32]),
-        );
-        self.run_tool("paint", &self.paint, &self.paint_bind, radius);
+        // SAFETY: `paint` checks its place against the grid, and `cells`
+        // holds a word for every cell of it.
+        unsafe {
+            kernels::paint::launch_unchecked(
+                &self.client,
+                Self::brush_groups(radius),
+                CubeDim::new_2d(GROUP_SMALL, GROUP_SMALL),
+                self.cells.arg(),
+                self.width,
+                self.height,
+                seed,
+                kelvin,
+                cx,
+                cy,
+                radius,
+                material as u32,
+            );
+        }
     }
 
     /// Warm or cool a filled circle of the world by `degrees` at its centre,
@@ -849,12 +756,22 @@ impl Simulation {
             return;
         }
         let radius = radius.max(0);
-        self.queue.write_buffer(
-            &self.heat_brush,
-            0,
-            bytemuck::cast_slice(&[cx, cy, radius, push]),
-        );
-        self.run_tool("heat", &self.heat, &self.heat_bind, radius);
+        // SAFETY: `heat` checks its place against the grid, and `cells`
+        // holds a word for every cell of it.
+        unsafe {
+            kernels::heat::launch_unchecked(
+                &self.client,
+                Self::brush_groups(radius),
+                CubeDim::new_2d(GROUP_SMALL, GROUP_SMALL),
+                self.cells.arg(),
+                self.width,
+                self.height,
+                cx,
+                cy,
+                radius,
+                push,
+            );
+        }
     }
 
     /// Blow a gust into a filled circle of the wind field: one sweep of the wind
@@ -869,33 +786,23 @@ impl Simulation {
         // The wind grid is half the world each way, so the circle is halved
         // to land on it, rounding the radius up so a small gust is not lost.
         let radius = (radius.max(0) + 1) / 2;
-        self.queue.write_buffer(
-            &self.gust_brush,
-            0,
-            bytemuck::cast_slice(&[cx.div_euclid(2), cy.div_euclid(2), radius, 0]),
-        );
-        self.queue.write_buffer(
-            &self.gust_push,
-            0,
-            bytemuck::cast_slice(&[dvx, dvy, 0.0, 0.0]),
-        );
-        self.run_tool("gust", &self.gust, &self.gust_bind, radius);
-    }
-
-    /// Dispatch a brush kernel over the square the brush covers.
-    fn run_tool(&self, label: &str, stage: &Stage, group: &wgpu::BindGroup, radius: i32) {
-        let side = radius as u32 * 2 + 1;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: None,
-            });
-            stage.dispatch(&mut pass, group, [side, side, 1]);
+        // SAFETY: `gust` checks its place against the wind grid, and `wind`
+        // holds a velocity for every cell of it.
+        unsafe {
+            kernels::gust::launch_unchecked(
+                &self.client,
+                Self::brush_groups(radius),
+                CubeDim::new_2d(GROUP_SMALL, GROUP_SMALL),
+                self.wind.arg(),
+                self.wind_width,
+                self.wind_height,
+                cx.div_euclid(2),
+                cy.div_euclid(2),
+                radius,
+                dvx,
+                dvy,
+            );
         }
-        self.queue.submit([encoder.finish()]);
     }
 
     /// Replace the whole world with `cells`, one material per cell from the
@@ -927,12 +834,9 @@ impl Simulation {
                 Self::cell_word(seed, index as u32, material, kelvin)
             })
             .collect();
-        // The weather is stilled first, and a queued write lands ahead of
-        // the next submission, so the cells go in after the buffers are
-        // zeroed rather than being wiped by it.
         self.still();
-        self.queue
-            .write_buffer(&self.cells, 0, bytemuck::cast_slice(&words));
+        self.client
+            .write(&self.cells.handle, Bytes::from_elems(words));
     }
 
     /// Empty the world and still the weather. The air is left at the ambient
@@ -942,24 +846,24 @@ impl Simulation {
         self.fill_air();
     }
 
-    /// Still the weather and zero the grid.
+    /// Still the weather: no wind, no tint, and no pressure, or the next
+    /// tick would start by pushing the still air around to suit a wind that
+    /// is no longer there.
     fn still(&self) {
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("clear"),
-            });
-        // Zero is air, and zero is calm, so clearing really is just zeroing.
-        // The pressure goes too, or the next tick would start by pushing the
-        // still air around to suit a wind that is no longer there.
-        encoder.clear_buffer(&self.cells, 0, None);
-        encoder.clear_buffer(&self.scratch, 0, None);
-        encoder.clear_buffer(&self.wind, 0, None);
-        encoder.clear_buffer(&self.wind_scratch, 0, None);
-        encoder.clear_buffer(&self.tint, 0, None);
-        encoder.clear_buffer(&self.tint_scratch, 0, None);
-        encoder.clear_buffer(&self.pressure, 0, None);
-        self.queue.submit([encoder.finish()]);
+        // SAFETY: `still` checks its place against the wind grid, and each
+        // of the three buffers holds what it needs for every cell of it.
+        unsafe {
+            kernels::still::launch_unchecked(
+                &self.client,
+                groups(self.wind_width, self.wind_height, GROUP_WIDE),
+                CubeDim::new_2d(GROUP_WIDE, GROUP_WIDE),
+                self.wind.arg(),
+                self.tint.arg(),
+                self.pressure.arg(),
+                self.wind_width,
+                self.wind_height,
+            );
+        }
     }
 }
 
@@ -968,18 +872,11 @@ mod tests {
     use super::*;
     use crate::materials::{EMPTY, LAVA, SAND, SOIL, STONE, WATER};
 
-    /// A GPU device with no window attached. The tests run the very kernels the
+    /// The GPU, with no window attached. The tests run the very kernels the
     /// game runs, on real hardware, because that is the only place the physics
     /// actually happens. A machine with no usable adapter cannot run them.
-    fn headless() -> (wgpu::Device, wgpu::Queue) {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
-            .expect("no GPU adapter to run the kernels on");
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("test device"),
-            ..Default::default()
-        }))
-        .expect("request device")
+    fn headless() -> &'static Gpu {
+        Gpu::get().expect("no GPU to run the kernels on")
     }
 
     /// The world, read back.
@@ -1154,8 +1051,8 @@ mod tests {
         // sand fall, and a flame with air next to it goes out after a moment.
         let registry = with_plugins();
         let fire = registry.find("Fire").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         sim.paint_disk(CX, FLOOR - 96, 10, fire);
         assert!(snapshot(&sim).count(fire) > 0);
         run(&mut sim, 15);
@@ -1180,8 +1077,8 @@ mod tests {
         let registry = with_plugins();
         let fire = registry.find("Fire").unwrap();
         let steam = registry.find("Steam").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         basin(&mut sim, 40, 10, WATER);
         run(&mut sim, 20);
@@ -1234,8 +1131,8 @@ mod tests {
         // the air well above it should be blowing upwards.
         let registry = with_plugins();
         let steam = registry.find("Steam").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         for _ in 0..60 {
             sim.paint_disk(CX, FLOOR - 76, 15, steam);
             sim.step();
@@ -1254,8 +1151,8 @@ mod tests {
 
     #[test]
     fn sand_falls_onto_the_ground_and_stays_there() {
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.paint_disk(CX, FLOOR - 436, 14, SAND);
         let painted = snapshot(&sim).count(SAND);
@@ -1283,8 +1180,8 @@ mod tests {
         // a seven-cell-wide spout, the heap should end up many times that
         // across; anything near the width of the spout means the tumble is not
         // firing and the sand is piling straight up.
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut sim, STONE);
         for y in ((FLOOR - 476)..(FLOOR - 296)).step_by(6) {
             sim.paint_disk(CX, y, 3, SAND);
@@ -1308,8 +1205,8 @@ mod tests {
     fn water_finds_its_own_level() {
         // Water poured into one spot of a basin should end up spread far wider
         // than it was painted. Sand in the same place would not.
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.paint_disk(CX, FLOOR - 296, 20, WATER);
         run(&mut sim, 500);
@@ -1330,8 +1227,8 @@ mod tests {
         // Quartz and basalt melt are about as dense as each other, so neither
         // displaces the other: sand poured on a lava pool heaps up on the
         // surface the way it would on the ground.
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut sim, STONE);
         basin(&mut sim, 60, 40, LAVA);
         run(&mut sim, 50);
@@ -1360,8 +1257,8 @@ mod tests {
         // hanging in the sea as stone would.
         let registry = with_plugins();
         let black = registry.find("Black Sand").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.paint_disk(CX, FLOOR - 56, 60, WATER);
         run(&mut sim, 200);
@@ -1387,8 +1284,8 @@ mod tests {
     fn sand_sinks_through_water() {
         // Sand is denser than water, so a grain dropped into a pool ends up
         // under it rather than floating.
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.paint_disk(CX, FLOOR - 76, 30, WATER);
         run(&mut sim, 200);
@@ -1417,8 +1314,8 @@ mod tests {
         // Not all of the lava goes. The stone the first contact makes is solid,
         // so it seals the two apart and whatever is under the crust survives,
         // which is what a lava flow hit by rain actually does.
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut sim, STONE);
         let stone_before = snapshot(&sim).count(STONE);
         sim.paint_disk(CX, FLOOR - 66, 20, LAVA);
@@ -1449,8 +1346,8 @@ mod tests {
         // across it; lava is something like a hundred thousand times as
         // viscous, so it should still be heaped up in a mound a fraction of
         // the width. Both go in one world so they get the same weather.
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.paint_disk(CX - 400, FLOOR - 296, 20, WATER);
         sim.paint_disk(CX + 400, FLOOR - 296, 20, LAVA);
@@ -1487,8 +1384,8 @@ mod tests {
         // it goes rather than boiling it.
         let registry = with_plugins();
         let acid = registry.find("Hydrochloric Acid").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         basin(&mut sim, 50, 30, WATER);
         run(&mut sim, 20);
@@ -1522,8 +1419,8 @@ mod tests {
         let registry = with_plugins();
         let acid = registry.find("Hydrochloric Acid").unwrap();
         let steam = registry.find("Steam").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.paint_disk(CX, FLOOR - 66, 20, LAVA);
         run(&mut sim, 120);
@@ -1548,8 +1445,8 @@ mod tests {
         let registry = with_plugins();
         let acid = registry.find("Sulfuric Acid").unwrap();
         let steam = registry.find("Steam").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         basin(&mut sim, 50, 30, WATER);
         run(&mut sim, 20);
@@ -1588,8 +1485,8 @@ mod tests {
         let registry = with_plugins();
         let hydrochloric = registry.find("Hydrochloric Acid").unwrap();
         let sulfuric = registry.find("Sulfuric Acid").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         sim.fill(0, FLOOR - 40, GRID_W as i32 - 1, FLOOR, STONE);
         // A wooden wall down the middle keeps the two apart. Hydrochloric
         // acid leaves wood alone, and what sulfuric acid chars stays solid.
@@ -1635,8 +1532,8 @@ mod tests {
         let wood = registry.find("Wood").unwrap();
         let charcoal = registry.find("Char").unwrap();
         let soaked = registry.find("Soaked Char").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.fill(CX - 15, FLOOR - 36, CX + 15, FLOOR - 6, wood);
         let wood_before = snapshot(&sim).count(wood);
@@ -1668,8 +1565,8 @@ mod tests {
         let wood = registry.find("Wood").unwrap();
         let charcoal = registry.find("Char").unwrap();
         let soaked = registry.find("Soaked Char").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         let top = FLOOR - 80;
         sim.fill(0, top, GRID_W as i32 - 1, FLOOR, wood);
         let (splash, pool) = (CX - 600, CX + 600);
@@ -1713,8 +1610,8 @@ mod tests {
         let acid = registry.find("Hydrochloric Acid").unwrap();
         let wood = registry.find("Wood").unwrap();
         let charcoal = registry.find("Char").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         sim.fill(0, FLOOR - 6, GRID_W as i32 - 1, FLOOR, wood);
         let wood_before = snapshot(&sim).count(wood);
         sim.paint_disk(CX, FLOOR - 40, 10, acid);
@@ -1734,8 +1631,8 @@ mod tests {
         // ground too.
         let registry = with_plugins();
         let gas = registry.find("Hydrogen Chloride").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         let start = FLOOR - 300;
         sim.paint_disk(CX - 400, start, 10, gas);
@@ -1788,8 +1685,8 @@ mod tests {
         let hydrochloric = registry.find("Hydrochloric Acid").unwrap();
         let sulfuric = registry.find("Sulfuric Acid").unwrap();
         let gas = registry.find("Hydrogen Chloride").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         basin(&mut sim, 50, 15, sulfuric);
         run(&mut sim, 20);
@@ -1819,8 +1716,8 @@ mod tests {
         let registry = with_plugins();
         let gas = registry.find("Hydrogen Chloride").unwrap();
         let acid = registry.find("Hydrochloric Acid").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         basin(&mut sim, 50, 30, WATER);
         run(&mut sim, 20);
@@ -1857,8 +1754,8 @@ mod tests {
         let registry = with_plugins();
         let salt = registry.find("Salt").unwrap();
         let brine = registry.find("Salt Water").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         basin(&mut sim, 50, 30, WATER);
         run(&mut sim, 20);
@@ -1889,8 +1786,8 @@ mod tests {
         let salt = registry.find("Salt").unwrap();
         let brine = registry.find("Salt Water").unwrap();
         let steam = registry.find("Steam").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.paint_disk(CX, FLOOR - 66, 20, LAVA);
         run(&mut sim, 120);
@@ -1908,8 +1805,8 @@ mod tests {
         let salt = registry.find("Salt").unwrap();
         let acid = registry.find("Sulfuric Acid").unwrap();
         let gas = registry.find("Hydrogen Chloride").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.paint_disk(CX, FLOOR - 20, 12, salt);
         run(&mut sim, 60);
@@ -1936,8 +1833,8 @@ mod tests {
         let salt = registry.find("Salt").unwrap();
         let flame = registry.find("Sodium Flame").unwrap();
         let fire = registry.find("Fire").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.paint_disk(CX, FLOOR - 20, 12, salt);
         run(&mut sim, 60);
@@ -1961,8 +1858,8 @@ mod tests {
         let solution = registry.find("Sulfate Water").unwrap();
         let crystal = registry.find("Glauber's Salt").unwrap();
         let tip = registry.find("Glauber's Salt Tip").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         basin(&mut sim, 50, 40, solution);
         run(&mut sim, 20);
@@ -2020,8 +1917,8 @@ mod tests {
         let registry = with_plugins();
         let sulfate = registry.find("Sodium Sulfate").unwrap();
         let solution = registry.find("Sulfate Water").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         basin(&mut sim, 50, 30, WATER);
         run(&mut sim, 20);
@@ -2044,8 +1941,8 @@ mod tests {
         let registry = with_plugins();
         let sulfate = registry.find("Sodium Sulfate").unwrap();
         let crystal = registry.find("Glauber's Salt").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.fill(CX - 10, FLOOR - 26, CX + 10, FLOOR - 6, crystal);
         sim.paint_disk(CX + 25, FLOOR - 20, 8, LAVA);
@@ -2062,8 +1959,8 @@ mod tests {
     fn a_painted_cell_starts_at_the_air_temperature_or_its_own() {
         let registry = with_plugins();
         let fire = registry.find("Fire").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         sim.paint_disk(CX, FLOOR - 50, 3, SAND);
         sim.fill(CX + 20, FLOOR - 50, CX + 25, FLOOR - 45, STONE);
         sim.paint_disk(CX + 40, FLOOR - 50, 3, LAVA);
@@ -2089,8 +1986,8 @@ mod tests {
 
     #[test]
     fn heat_spreads_from_lava_into_the_rock_beside_it_and_not_far() {
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         // A slab of stone with a pool of lava set into the top of it.
         sim.fill(CX - 100, FLOOR - 40, CX + 100, FLOOR, STONE);
         sim.fill(CX - 10, FLOOR - 40, CX + 10, FLOOR - 30, LAVA);
@@ -2124,8 +2021,8 @@ mod tests {
         // the sum of the temperatures over the slab stays the same, which is
         // what the dithered rounding has to get right on average. The slab
         // is wide enough that nothing reaches its edges in the time.
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         let (x0, y0, x1, y1) = (CX - 120, FLOOR - 120, CX + 120, FLOOR);
         sim.fill(x0, y0, x1, y1, STONE);
         sim.heat_disk(CX, FLOOR - 60, 12, 900.0);
@@ -2162,8 +2059,8 @@ mod tests {
 
     #[test]
     fn warmed_rock_cools_back_to_the_air_in_time() {
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         sim.paint_disk(CX, FLOOR - 60, 6, STONE);
         sim.heat_disk(CX, FLOOR - 60, 6, 500.0);
         run(&mut sim, 1200);
@@ -2178,8 +2075,8 @@ mod tests {
     fn water_boils_from_heat_alone() {
         let registry = with_plugins();
         let steam = registry.find("Steam").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         basin(&mut sim, 40, 20, WATER);
         run(&mut sim, 20);
@@ -2195,8 +2092,8 @@ mod tests {
     fn chilled_steam_condenses_and_a_hot_stone_is_quenched_by_cold() {
         let registry = with_plugins();
         let steam = registry.find("Steam").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         // A cloud of steam in the open, well away from any ceiling it could
         // condense on, holds itself at the boil and stays steam.
@@ -2248,8 +2145,8 @@ mod tests {
         let fire = registry.find("Fire").unwrap();
         let crystal = registry.find("Glauber's Salt").unwrap();
         let sulfate = registry.find("Sodium Sulfate").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.fill(CX - 10, FLOOR - 40, CX + 10, FLOOR - 6, wood);
         sim.fill(CX + 200, FLOOR - 26, CX + 220, FLOOR - 6, crystal);
@@ -2277,8 +2174,8 @@ mod tests {
 
     #[test]
     fn a_hot_grain_carries_its_heat_as_it_falls() {
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut sim, STONE);
         // One grain, heated, dropped from a height. A lone grain gives its
         // heat up to the air around it in a second or so, since a cell of
@@ -2304,8 +2201,8 @@ mod tests {
         let brine = registry.find("Salt Water").unwrap();
         let gas = registry.find("Hydrogen Chloride").unwrap();
         let steam = registry.find("Steam").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         basin(&mut sim, 50, 30, brine);
         basin_at(&mut sim, CX + 600, 50, 30, WATER);
@@ -2347,8 +2244,8 @@ mod tests {
         let registry = with_plugins();
         let ice = registry.find("Ice").unwrap();
         let thawing = registry.find("Thawing Ice").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.fill(CX - 10, FLOOR - 26, CX + 10, FLOOR - 6, ice);
         let block = snapshot(&sim).count(ice);
@@ -2389,8 +2286,8 @@ mod tests {
         let thawing = registry.find("Thawing Ice").unwrap();
         let salt = registry.find("Salt").unwrap();
         let brine = registry.find("Salt Water").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         basin(&mut sim, 40, 10, WATER);
         sim.fill(CX + 390, FLOOR - 16, CX + 410, FLOOR - 6, ice);
@@ -2444,8 +2341,8 @@ mod tests {
         let snow = registry.find("Snow").unwrap();
         let wet = registry.find("Wet Snow").unwrap();
         let ice = registry.find("Ice").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         let heap = |sim: &mut Simulation| {
             sim.clear();
             floor(sim, STONE);
@@ -2487,8 +2384,8 @@ mod tests {
         let registry = with_plugins();
         let dryice = registry.find("Dry Ice").unwrap();
         let gas = registry.find("Carbon Dioxide").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.paint_disk(CX, FLOOR - 12, 6, dryice);
         let painted = snapshot(&sim).count(dryice);
@@ -2531,8 +2428,8 @@ mod tests {
         let oil = registry.find("Oil").unwrap();
         let burning = registry.find("Burning Oil").unwrap();
         let gas = registry.find("Carbon Dioxide").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         // Two pools, each water poured over oil, so the oil has to rise.
         let (left, right) = (CX - 300, CX + 300);
@@ -2598,8 +2495,8 @@ mod tests {
         let flame = registry.find("Sulfur Flame").unwrap();
         let dioxide = registry.find("Sulfur Dioxide").unwrap();
         let sulfurous = registry.find("Sulfurous Acid").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         // One heap to melt, one to light.
         sim.paint_disk(CX - 300, FLOOR - 16, 10, sulfur);
@@ -2666,8 +2563,8 @@ mod tests {
         let salt = registry.find("Salt").unwrap();
         let molten = registry.find("Molten Glass").unwrap();
         let glass = registry.find("Glass").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         // Two pools of lava, one with sand and salt dropped on it in pinches
         // side by side, the other with sand alone.
@@ -2709,8 +2606,8 @@ mod tests {
         // gets to the GPU through `set_tables`. Acid from a script should then
         // fall like the liquid it says it is, which needs the props table
         // rewritten, and eat the stone floor, which needs the new rules bound.
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut sim, STONE);
         let stone_before = snapshot(&sim).count(STONE);
 
@@ -2754,8 +2651,8 @@ mod tests {
         // Soil is a solid, so unlike sand it does not slump. This is the test
         // that would fail if the movement kernel started treating every
         // material as mobile.
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         sim.paint_disk(CX, 100, 25, SOIL);
         let before = snapshot(&sim);
         run(&mut sim, 300);
@@ -2774,8 +2671,8 @@ mod tests {
         // The movement kernel shifts its block grid by a cell on alternate
         // passes, which leaves half a block hanging off each edge. Getting that
         // wrong loses cells at the borders, so fill the edges and count.
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         for y in (0..GRID_H as i32).step_by(10) {
             sim.paint_disk(2, y, 4, SAND);
             sim.paint_disk(GRID_W as i32 - 3, y, 4, SAND);
@@ -2799,14 +2696,14 @@ mod tests {
         // Loose material in mid air rides the wind. Two identical worlds, one
         // with the wind tool swept through it and one left to the weather, so
         // what is being measured is the gust rather than gravity.
-        let (device, queue) = headless();
+        let gpu = headless();
 
-        let mut still = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let mut still = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut still, STONE);
         still.paint_disk(CX - 200, FLOOR - 456, 10, SAND);
         run(&mut still, 400);
 
-        let mut blown = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let mut blown = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut blown, STONE);
         blown.paint_disk(CX - 200, FLOOR - 456, 10, SAND);
         for _ in 0..400 {
@@ -2830,8 +2727,8 @@ mod tests {
         // makes the wind tool look like anything. A heap is left to settle,
         // then a fan is held under it, and the top of the sand should end up
         // far above where it was resting.
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.paint_disk(CX, FLOOR - 56, 20, SAND);
         run(&mut sim, 300);
@@ -2864,8 +2761,8 @@ mod tests {
         // tool. A gust is blown to the right for a moment and the world is left
         // alone; some time later the air well beyond where the tool ever
         // reached should be moving, and moving to the right.
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         for _ in 0..20 {
             sim.add_wind_disk(300, 250, 40, 6.0, 0.0);
             sim.step();
@@ -2890,8 +2787,8 @@ mod tests {
         // The other half of the same claim, seen in the sand: the gust is
         // blown upwind of a heap that has settled, the tool never reaches the
         // heap, and the heap should still be shifted the way the wind went.
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut sim, STONE);
         sim.paint_disk(CX + 20, FLOOR - 26, 12, SAND);
         run(&mut sim, 200);
@@ -2917,15 +2814,15 @@ mod tests {
         // as one that never was. Two worlds at the same tick, so they share the
         // same prevailing breeze; one had a hard gust in its past. Sand dropped
         // into each afterwards should land in the same place.
-        let (device, queue) = headless();
+        let gpu = headless();
 
-        let mut still = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let mut still = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut still, STONE);
         run(&mut still, 1000);
         still.paint_disk(CX, FLOOR - 436, 10, SAND);
         run(&mut still, 300);
 
-        let mut blown = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let mut blown = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut blown, STONE);
         for _ in 0..100 {
             blown.add_wind_disk(CX, FLOOR - 246, 200, 6.0, 0.0);
@@ -2950,8 +2847,8 @@ mod tests {
         // Sand left hanging in the air by the generator should then fall
         // like any painted sand, which is the whole point of loading rather
         // than drawing: the world is alive the moment it is in.
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         sim.paint_disk(CX, 250, 40, LAVA);
         run(&mut sim, 5);
 
@@ -2989,8 +2886,8 @@ mod tests {
         let fire = registry.find("Fire").unwrap();
         let wood = registry.find("Wood").unwrap();
         let leaves = registry.find("Leaves").unwrap();
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         for y in (FLOOR - 96)..(FLOOR - 36) {
             sim.paint_disk(CX, y, 1, wood);
@@ -3023,9 +2920,9 @@ mod tests {
         let smoke = registry.find("Smoke").unwrap();
         let wood = registry.find("Wood").unwrap();
         let leaves = registry.find("Leaves").unwrap();
-        let (device, queue) = headless();
+        let gpu = headless();
 
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         for _ in 0..60 {
             sim.paint_disk(CX, FLOOR - 31, 6, fire);
@@ -3033,7 +2930,7 @@ mod tests {
             assert_eq!(snapshot(&sim).count(smoke), 0, "fire alone made smoke");
         }
 
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         floor(&mut sim, STONE);
         for y in (FLOOR - 96)..(FLOOR - 36) {
             sim.paint_disk(CX, y, 1, wood);
@@ -3074,7 +2971,7 @@ mod tests {
         let registry = with_plugins();
         let smoke = registry.find("Smoke").unwrap();
         let fire = registry.find("Fire").unwrap();
-        let (device, queue) = headless();
+        let gpu = headless();
         let strongest = |sim: &Simulation| {
             sim.read_tint()
                 .expect("read the tint back")
@@ -3082,12 +2979,12 @@ mod tests {
                 .fold(0.0f32, |most, t| most.max(t[3]))
         };
 
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         sim.paint_disk(CX, FLOOR - 96, 10, fire);
         run(&mut sim, 20);
         assert_eq!(strongest(&sim), 0.0, "fire stained the air");
 
-        let mut sim = Simulation::new(&device, &queue, &registry, Grid::DESKTOP);
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
         sim.paint_disk(CX, FLOOR - 96, 10, smoke);
         run(&mut sim, 20);
         let tint = sim.read_tint().unwrap();
@@ -3111,8 +3008,8 @@ mod tests {
 
     #[test]
     fn the_eraser_clears_what_the_brush_painted() {
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         sim.paint_disk(CX, 250, 20, STONE);
         assert!(snapshot(&sim).count(STONE) > 0);
         sim.paint_disk(CX, 250, 25, EMPTY);
@@ -3121,8 +3018,8 @@ mod tests {
 
     #[test]
     fn a_filled_rectangle_is_clipped_and_reads_back_cell_by_cell() {
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         // Corners in the wrong order, and hanging off the right edge.
         let right = GRID_W - 1;
         sim.fill(GRID_W as i32 + 5, 12, (right - 9) as i32, 10, STONE);
@@ -3150,8 +3047,8 @@ mod tests {
 
     #[test]
     fn clearing_empties_the_whole_world() {
-        let (device, queue) = headless();
-        let mut sim = Simulation::new(&device, &queue, &Registry::builtin(), Grid::DESKTOP);
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         floor(&mut sim, SOIL);
         sim.paint_disk(CX, 200, 30, WATER);
         run(&mut sim, 20);

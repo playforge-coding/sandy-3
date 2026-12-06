@@ -15,10 +15,13 @@ where the tick happens. Here the grid lives in a GPU buffer from the moment it
 is created, every tick is a handful of compute dispatches over it, and the
 renderer reads that same buffer. Nothing is ever copied back to main memory.
 
-The kernels are written as ordinary Rust functions and turned into WGSL while
-the crate compiles, by [unipute](https://github.com/playforge-coding/unipute).
-Unipute has no graphics side yet, so the drawing is hand-written WGSL, and
-[`wgpu`](https://docs.rs/wgpu) puts both on the card.
+The kernels are written as ordinary Rust functions with
+[CubeCL](https://github.com/tracel-ai/cubecl), which type checks them with the
+rest of the crate and compiles them, when the game starts, for whatever it is
+running on: Metal's shading language on a Mac, WGSL elsewhere, and CUDA, ROCm
+or plain CPU code on a build that asks for those (see
+[What it computes on](#what-it-computes-on)). The drawing is hand-written WGSL,
+put on the card by [`wgpu`](https://docs.rs/wgpu).
 
 ## Materials
 
@@ -652,6 +655,51 @@ It needs a GPU with compute shaders, so Vulkan, Metal or D3D12. `sandy-3
 --help` lists the few arguments, all of them about running a script (see
 [Scripting](#scripting)).
 
+### What it computes on
+
+The kernels name no graphics API. When the game starts it asks CubeCL for the
+most capable runtime the build has that this machine can use, and the kernels
+are compiled for that one. A plain build has one runtime, wgpu, which covers
+every GPU the game can draw with; the rest are Cargo features, because each
+wants its own toolchain on the machine that builds it.
+
+| Runtime | Feature | What it is for |
+| ------- | ------- | -------------- |
+| wgpu    | always there | Any GPU with compute shaders. The kernels are compiled to Metal's shading language on a Mac or an iPhone, to SPIR-V on Vulkan on Linux and Windows, and to WGSL anywhere else or when the native compiler cannot be used. |
+| CUDA    | `cuda`  | NVIDIA cards. |
+| ROCm    | `rocm`  | AMD cards. ROCm has to be installed to build it. |
+| Metal   | `metal` | Apple GPUs through Metal directly, without wgpu in between. On an M4 it runs a tick no faster than wgpu does, so it is only used when asked for by name. |
+| CPU     | `cpu`   | No GPU to compute on: the kernels compiled to machine code and run on every core. About twenty times slower than the GPU on an M4, so a last resort. |
+
+```sh
+cargo run --release --features cuda
+```
+
+With more than one built in, they are tried in the order CUDA, ROCm, wgpu,
+Metal and last the CPU, and the first that finds hardware to run on is the one
+used. `SANDY_COMPUTE` picks one by name instead, `wgpu`, `cuda`, `rocm`,
+`metal` or `cpu`, and the game stops with the reason if that one is not built
+in or has nothing to run on:
+
+```sh
+SANDY_COMPUTE=wgpu cargo run --release --features cuda
+```
+
+`RUST_LOG=sandy_3=info` shows which one it came up on, in a line like
+`simulating with wgpu<msl> and drawing on Apple M4 (Metal)`.
+
+wgpu is the only runtime whose memory the renderer can read where it lies, so
+on it the world never leaves the GPU. On the others the world is copied to the
+renderer before each frame (see [Drawing](#drawing)), which is worth paying
+only when the runtime is enough faster at the tick to cover it.
+
+wgpu, Metal and the CPU have all been run on a Mac, where they give the same
+world down to the last cell. The SPIR-V compiler, CUDA and ROCm have not been
+run at all: the Linux and Windows builds compile and link with SPIR-V in, and
+that is as far as they have been taken. If SPIR-V gives trouble on a machine,
+taking the `wgpu-spirv` block out of `Cargo.toml` puts that build back on
+WGSL.
+
 Each [GitHub release](https://github.com/playforge-coding/sandy-3/releases)
 also carries prebuilt binaries for Linux (x86_64), macOS (Apple silicon) and
 Windows (x86_64), and an APK for Android (arm64). The release is made by
@@ -677,6 +725,7 @@ src/
 │   └── …             water, lava, soil
 ├── kernels.rs      The simulation, as compute kernels written in Rust
 ├── sim.rs          The GPU buffers the world lives in, and the pass order
+├── device.rs       Bringing the GPU up, and picking what the kernels run on
 ├── gpu.rs          The renderer, which needs no window, and the surface, which does
 ├── scene.wgsl      Draws the world straight out of the cell buffer
 ├── bloom.wgsl      Gives the emissive materials their halo
@@ -878,6 +927,12 @@ glow are drawn once at the grid's resolution whatever the zoom, and the
 composite is told which rectangle of them to fit to the window, so a zoomed
 frame costs the same as a whole one and a grain blown up is a crisp square.
 
+That holds when the kernels run through wgpu, which is the usual case: the
+renderer then draws with the very device the simulation computes on. On a
+build that computes with CUDA, ROCm, Metal's own runtime or the CPU, the world
+is in memory wgpu cannot see into, so the renderer keeps buffers of its own
+and the world is copied into them before each frame is drawn.
+
 A frame that a screenshot or a recording wants gets one more pass: the same
 composite drawn again into an offscreen image at the grid's resolution, which
 is copied into a buffer the CPU can read. The read is not waited for; the
@@ -891,7 +946,7 @@ The grid is 3000 by 1500 on a desktop, four and a half million cells and
 thirty-six times the area of Sandy 2's, which is most of the point. At sixty
 ticks a second, each one a reaction pass and three movement passes, that is
 over a billion cell updates a second. The size is a value rather than a
-constant, chosen when the world is made: the kernels take it as a uniform,
+constant, chosen when the world is made: the kernels take it as an argument,
 the renderer sizes its images from it, and a phone asks for a smaller one
 (see [On a phone](#on-a-phone)).
 
@@ -902,10 +957,10 @@ runs on a grid half the size each way, its pressure solve works in place on
 every other cell rather than bouncing between two buffers, and the spin and
 the divergence are measured inside the kernels that need them rather than in
 passes of their own. The grid's own passes are trimmed too: a cell only
-walks the rules for its own material, and the kernels are handed to wgpu
-without the bounds and division checks it would otherwise add, since they
-check every index themselves. Headless on an Apple M4, a tick of a forest
-world takes about eight milliseconds, the heat being a third of one of
+walks the rules for its own material, and the kernels are launched without
+the bounds checks CubeCL would otherwise add, since they check every index
+themselves. Headless on an Apple M4, a tick of a forest
+world takes about seven milliseconds, the heat being a third of one of
 those, so the world runs at full speed with room to spare and at double
 speed too.
 
@@ -1012,7 +1067,7 @@ cargo fmt && cargo clippy
 is faster than LLVM at producing unoptimised binaries. That is the only reason
 for nightly; nothing in the code needs it.
 
-Dependencies go through cranelift too, bar three. egui rasterises glyphs with
+Dependencies go through cranelift too, bar a few. egui rasterises glyphs with
 `vello_cpu`, which reaches for NEON through `fearless_simd`, and cranelift has
 no aarch64 lowering for some of those intrinsics, so a debug build of those
 crates aborts the moment the first glyph is drawn. `Cargo.toml` names
@@ -1021,8 +1076,16 @@ three are needed: `fearless_simd` is generic, so its code lands in whichever
 crate instantiates it, and naming only `fearless_simd` leaves the trapping
 instructions sitting in the two vello crates.
 
-On an M-series Mac that takes a clean debug build from 23s to 18s, and the
-`target` directory it leaves behind from 944MB to 719MB.
+The rest are the parts of CubeCL's compiler that define its operations:
+`pliron`, `cubecl-ir` and `cubecl-cpp`, and with the `cpu` feature on
+`pliron-llvm`, `cubecl-llvm` and `cubecl-cpu` too. Each operation is
+registered in a linker section, and with cranelift's output the macOS linker
+gives up on them with "custom section index overflow", so they stay on LLVM
+as well.
+
+On an M-series Mac that takes a clean debug build from 56s to 47s, and the
+`target` directory it leaves behind from 2.8GB to 2.3GB. Most of both is
+CubeCL, which brings a compiler of its own along.
 
 ### sccache
 
@@ -1030,11 +1093,11 @@ On an M-series Mac that takes a clean debug build from 23s to 18s, and the
 artefacts in a cache outside `target`. The two settings solve different halves
 of the same problem: cranelift makes a fresh compile quicker, and sccache means
 a compile that has been done before does not happen again at all. A `cargo
-clean` followed by a rebuild costs 7s rather than the 18s above, because every
+clean` followed by a rebuild costs 22s rather than the 47s above, because every
 crate comes back out of the cache.
 
 The cache key covers the codegen backend, so the split above survives it: the
-three LLVM crates never get handed an object that was built with cranelift. It
+LLVM crates never get handed an object that was built with cranelift. It
 is worth knowing anyway when a build behaves oddly, and `sccache --show-stats`
 is the first place to look. Clearing it is `sccache --zero-stats` for the
 counters and `rm -rf ~/.cache/sccache` (`~/Library/Caches/Mozilla.sccache` on
@@ -1042,7 +1105,7 @@ macOS) for the artefacts.
 
 The one thing it does spoil is timing a build. `cargo clean` no longer means a
 cold build, so any measurement of compile time wants the `RUSTC_WRAPPER=` above
-to switch the wrapper off for that run. The 23s and 18s figures were taken that
+to switch the wrapper off for that run. The 56s and 47s figures were taken that
 way.
 
 The release workflow uses the same wrapper. The

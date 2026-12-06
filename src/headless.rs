@@ -9,6 +9,7 @@
 //! the script failed, which is what makes it a test runner.
 
 use crate::capture::Capture;
+use crate::device::Gpu;
 use crate::gpu::Renderer;
 use crate::plugins::Plugins;
 use crate::scripting::{Clock, Host, Script, Source, Status};
@@ -29,28 +30,12 @@ impl Headless {
     /// Bring the GPU up and build an empty world that knows the built-in
     /// plugins and any in the plugins folder.
     pub fn new() -> Result<Self, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|err| {
-            format!(
-                "no GPU to run on: {err}. This needs a GPU with compute shaders, so Vulkan, Metal \
-                 or D3D12"
-            )
-        })?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("sandy headless"),
-            ..Default::default()
-        }))
-        .map_err(|err| format!("could not open the GPU: {err}"))?;
-
+        let gpu = Gpu::get()?;
         let mut plugins = Plugins::new();
         plugins.load_builtin();
         plugins.load_dir();
-        let sim = Simulation::new(&device, &queue, &plugins.registry(), plugins.grid());
-        let renderer = Renderer::new(&device, &queue, &sim);
+        let sim = Simulation::new(gpu, &plugins.registry(), plugins.grid());
+        let renderer = Renderer::new(gpu, &sim);
         Ok(Headless {
             plugins,
             sim,

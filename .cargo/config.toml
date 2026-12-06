@@ -33,7 +33,7 @@ BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android = { value = "--target=aarch64-lin
 
 # Cargo.toml sets this too, to the same value, so the duplication is harmless.
 # Keep the backend settings there rather than here: Cargo.toml also names the
-# three dependencies that have to stay on LLVM, and having the whole picture in
+# dependencies that have to stay on LLVM, and having the whole picture in
 # one file is worth more than saving these two lines.
 [profile.dev]
 codegen-backend = "cranelift"

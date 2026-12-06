@@ -1,10 +1,17 @@
-//! All the wgpu state: the device, the surface, and the per-frame draw.
+//! The drawing: the surface, and the per-frame draw.
 //!
 //! The simulation in [`crate::sim`] owns the world as a GPU buffer and never
-//! hands it back, so there is nothing to upload here. A frame is four fullscreen
-//! passes: draw the world from that buffer into an offscreen image, pull the
-//! glowing pixels out of it and blur them twice, then put the two together on
-//! the window with the control panel over the top.
+//! hands it back. A frame is four fullscreen passes: draw the world from that
+//! buffer into an offscreen image, pull the glowing pixels out of it and blur
+//! them twice, then put the two together on the window with the control panel
+//! over the top.
+//!
+//! Where the scene pass finds the world depends on what the simulation is
+//! computing on (see [`crate::device`]). When that is wgpu, the renderer is on
+//! the same device and binds the simulation's own buffers, so there is nothing
+//! to upload. On any other runtime the world is in memory wgpu cannot reach,
+//! and the renderer keeps buffers of its own that the world is copied into
+//! before each draw.
 //!
 //! The first three passes need no window, and nor does the capture below, so
 //! they live in [`Renderer`] on their own. [`State`] is the rest: the surface,
@@ -33,12 +40,18 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Instant;
 
+use cubecl::client::Client;
 use winit::window::Window;
 
 use crate::capture::Frame;
+use crate::device::Gpu;
 use crate::materials::Registry;
-use crate::sim::{Grid, Simulation};
+use crate::sim::{Field, Fields, Grid, Simulation};
 use crate::view::View;
+
+/// The server behind a client of CubeCL's wgpu runtime, which is what a
+/// buffer of the simulation's is asked of to get the wgpu buffer under it.
+type WgpuServer = cubecl::wgpu::WgpuServer<cubecl::wgpu::AutoCompiler>;
 
 /// How far the glow spreads, in grid cells per blur tap. Larger is a wider halo.
 const GLOW_SPREAD: f32 = 1.5;
@@ -87,12 +100,60 @@ pub const TICK_DT: f64 = 1.0 / TICKS_PER_SECOND;
 /// run all of it at once. Dropping the missed time instead is the usual answer.
 const MAX_FRAME_TIME: f64 = 0.25;
 
+/// The world as the scene pass reads it: the simulation's buffers, and how
+/// they get in front of the shader.
+struct World {
+    /// The client the simulation computes through.
+    client: Client,
+    /// The simulation's buffers. Held even when they are bound where they
+    /// lie, so CubeCL keeps them for as long as the bind group points at them.
+    fields: Fields,
+    /// The renderer's own copies of those buffers, in the order
+    /// [`World::each`] gives them, when the simulation computes somewhere
+    /// wgpu cannot read. `None` when the two share a device.
+    mirrors: Option<[wgpu::Buffer; 4]>,
+}
+
+impl World {
+    /// The buffers the scene pass reads, in the order of its bindings bar
+    /// the uniform: the cells, the material table, the wind and the tint.
+    fn each(fields: &Fields) -> [&Field; 4] {
+        [&fields.cells, &fields.props, &fields.wind, &fields.tint]
+    }
+
+    /// Get the world as it is now in front of the scene pass, ahead of a
+    /// frame that draws it.
+    ///
+    /// On a shared device that only means handing the GPU the ticks CubeCL
+    /// has queued, so they are ahead of the frame in its queue. Otherwise the
+    /// world is read back and written into the mirrors, which waits for the
+    /// simulation to catch up; that is the price of computing on something
+    /// the renderer cannot see into.
+    fn sync(&self, queue: &wgpu::Queue) {
+        let Some(mirrors) = &self.mirrors else {
+            if let Err(err) = self.client.flush() {
+                log::error!("could not hand the simulation's work to the GPU: {err}");
+            }
+            return;
+        };
+        for (field, mirror) in Self::each(&self.fields).into_iter().zip(mirrors) {
+            match self.client.read_one(field.handle().clone()) {
+                Ok(bytes) => queue.write_buffer(mirror, 0, &bytes),
+                Err(err) => log::error!("could not copy the world out to draw it: {err}"),
+            }
+        }
+    }
+}
+
 /// The offscreen half of the drawing: the world lit and bloomed at the grid's
 /// own resolution, and the copy of that picture out to main memory. Nothing
 /// here touches a window, so a headless run has one of these and nothing else.
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
+
+    /// Where the scene pass reads the world from.
+    world: World,
 
     /// The scene shader's uniform: the grid's shape, and whether to colour
     /// the world by temperature.
@@ -283,8 +344,10 @@ fn fullscreen_pass(
 
 impl Renderer {
     /// The offscreen passes over `sim`'s buffers. The bind groups hold those
-    /// buffers, and the simulation never replaces them, so this is built once.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, sim: &Simulation) -> Self {
+    /// buffers, or the copies of them, and the simulation never replaces
+    /// them, so this is built once.
+    pub fn new(gpu: &Gpu, sim: &Simulation) -> Self {
+        let (device, queue) = (&gpu.device, &gpu.queue);
         let grid = sim.grid();
         let (capture_w, capture_h) = capture_size(grid);
 
@@ -457,32 +520,71 @@ impl Renderer {
         });
 
         // ---- Bind groups ----
-        let bg_scene = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scene"),
-            layout: &bgl_scene,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: sim.cells().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: sim.props().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: scene_world.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: sim.wind().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: sim.tint().as_entire_binding(),
-                },
-            ],
-        });
+        // The world's four buffers go in around the uniform, at bindings 0,
+        // 1, 3 and 4.
+        let scene_bind = |world: [wgpu::BindingResource; 4]| {
+            let [cells, props, wind, tint] = world;
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("scene"),
+                layout: &bgl_scene,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: cells,
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: props,
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: scene_world.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wind,
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: tint,
+                    },
+                ],
+            })
+        };
+        let client = sim.client().clone();
+        let fields = sim.fields();
+        let (bg_scene, mirrors) = if gpu.shared() {
+            // The simulation's buffers are wgpu buffers on this very device,
+            // so the scene pass reads them where they lie.
+            let buffers = World::each(&fields).map(|field| {
+                client
+                    .get_resource::<WgpuServer>(field.handle().clone())
+                    .expect("a buffer of the simulation's is a wgpu buffer on a shared device")
+            });
+            let bind_group = scene_bind(
+                buffers
+                    .each_ref()
+                    .map(|buffer| buffer.resource().as_wgpu_bind_resource()),
+            );
+            (bind_group, None)
+        } else {
+            let mirrors = World::each(&fields).map(|field| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("world mirror"),
+                    size: field.bytes(),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            });
+            let bind_group =
+                scene_bind(mirrors.each_ref().map(|buffer| buffer.as_entire_binding()));
+            (bind_group, Some(mirrors))
+        };
+        let world = World {
+            client,
+            fields,
+            mirrors,
+        };
         let image_bind = |label: &str, view: &wgpu::TextureView, samp: &wgpu::Sampler| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
@@ -604,6 +706,7 @@ impl Renderer {
         Renderer {
             device: device.clone(),
             queue: queue.clone(),
+            world,
             scene_world,
             pipeline_scene,
             pipeline_blur_h,
@@ -663,7 +766,12 @@ impl Renderer {
 
     /// The world, lit: draw it straight out of the simulation's buffer, pull
     /// out the glowing pixels and blur them sideways, then up and down.
+    ///
+    /// The ticks run so far are made sure of first, so the frame `encoder`
+    /// ends up in draws the world as it is now and not as it was a few
+    /// ticks ago.
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.world.sync(&self.queue);
         fullscreen_pass(
             encoder,
             "scene pass",
@@ -866,52 +974,28 @@ impl State {
     /// Bring up the GPU and build a world of `grid` cells that knows the
     /// materials in `registry`. Later changes to the registry go through
     /// [`Simulation::set_tables`].
-    pub async fn new(window: Arc<Window>, registry: &Registry, grid: Grid) -> State {
+    pub fn new(window: Arc<Window>, registry: &Registry, grid: Grid) -> State {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
+        let gpu = Gpu::get().unwrap_or_else(|err| panic!("{err}"));
+        let (instance, device, queue) =
+            (gpu.instance.clone(), gpu.device.clone(), gpu.queue.clone());
 
         // An `Arc<Window>` gives a 'static surface that keeps the window alive.
         let surface = instance
             .create_surface(window.clone())
             .expect("create surface");
+        // The GPU was picked before there was a window to ask about, so make
+        // sure it is one that can draw on this one.
+        assert!(
+            gpu.adapter.is_surface_supported(&surface),
+            "the GPU the game came up on, {}, cannot draw to this window",
+            gpu.adapter.get_info().name
+        );
 
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await
-            .expect(
-                "no suitable GPU adapter found. This needs a GPU with compute shaders, so Vulkan, \
-                 Metal or D3D12",
-            );
-
-        // The default limits, bar one: the iOS simulator's Metal offers
-        // fifteen inter-stage shader variables to the default's sixteen, and
-        // the shaders here use two, so asking for what the adapter has is
-        // no loss.
-        let mut limits = wgpu::Limits::default();
-        limits.max_inter_stage_shader_variables = limits
-            .max_inter_stage_shader_variables
-            .min(adapter.limits().max_inter_stage_shader_variables);
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("sandy device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits,
-                ..Default::default()
-            })
-            .await
-            .expect("request device");
-
-        let caps = surface.get_capabilities(&adapter);
+        let caps = surface.get_capabilities(&gpu.adapter);
         // Prefer a surface in gamma space, which is the one egui asks for and
         // warns about not getting. The offscreen images the renderer draws
         // through are sRGB whatever the window turns out to be, so the blur
@@ -940,8 +1024,8 @@ impl State {
         };
         surface.configure(&device, &config);
 
-        let sim = Simulation::new(&device, &queue, registry, grid);
-        let renderer = Renderer::new(&device, &queue, &sim);
+        let sim = Simulation::new(gpu, registry, grid);
+        let renderer = Renderer::new(gpu, &sim);
         let pipeline_composite = renderer.window_pipeline(config.format);
         let (viewport_buffer, bg_viewport) = renderer.viewport_binding(&View::default());
 

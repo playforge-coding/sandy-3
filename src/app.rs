@@ -565,11 +565,7 @@ impl App {
         self.plugins.set_grid(grid);
         self.plugins.load_builtin();
         self.load_plugin_dir();
-        self.state = Some(pollster::block_on(State::new(
-            window,
-            &self.plugins.registry(),
-            grid,
-        )));
+        self.state = Some(State::new(window, &self.plugins.registry(), grid));
         self.apply_commands();
         self.ensure_egui();
         // Open on a landscape, as long as some plugin has provided one.

@@ -1,5 +1,5 @@
-//! JavaScript plugins: scripts that add materials, brushes, tools and worlds
-//! while the game runs.
+//! JavaScript plugins: scripts that add materials, brushes, tools, worlds
+//! and events while the game runs.
 //!
 //! A plugin is one `.js` file. Dropped on the window, left in the `plugins`
 //! folder next to where the game is run from, or compiled in as one of
@@ -7,9 +7,11 @@
 //! whatever it registers through that object is in the game from then on. A
 //! material is a row in the [`Registry`] that
 //! [`crate::sim::Simulation::set_tables`] then uploads, a brush or a tool is a
-//! function the app calls every frame the mouse is held with it selected, and
-//! a world is a function that paints a whole landscape when the panel asks for
-//! it.
+//! function the app calls every frame the mouse is held with it selected, a
+//! world is a function that paints a whole landscape when the panel asks for
+//! it, and an event is a function called before every tick of the world,
+//! which is how something a click set off goes on happening after the mouse
+//! is let go: a meteor on its way down, a wave crossing the world.
 //!
 //! # What a script sees
 //!
@@ -23,7 +25,7 @@
 //! sandy.brush({ name: "Dot", onDrag: (t) => {
 //!     sandy.paint(t.x, t.y, 0, t.material);
 //! } });
-//! sandy.tool({ name: "Fan", onDrag: (t) => {
+//! sandy.tool({ name: "Fan", key: "N", onDrag: (t) => {
 //!     sandy.wind(t.x, t.y, 30, 0, -4);
 //! } });
 //! sandy.world({ name: "Flat", generate: (w) => {
@@ -34,19 +36,28 @@
 //!     }
 //! } });
 //! sandy.rule({ actor: "Water", above: 100, product: "Steam" });
+//! sandy.event({ name: "Drip", onTick: (e) => {
+//!     if (e.tick % 60 === 0) sandy.paint(100, 0, 1, "Water");
+//! } });
 //! sandy.find("Water")                   // an id, or undefined
 //! sandy.paint(x, y, radius, material)   // material is a name or an id
+//! sandy.fill(x0, y0, x1, y1, material)  // a rectangle
+//! sandy.fill(x0, y0, x1, y1, "Water", ["Empty", "Leaves"])  // over those only
+//! sandy.fill(x0, y0, x1, y1, "Water", { below: [[x0, y0], [x1, y1]] })  // a slope
 //! sandy.wind(x, y, radius, dvx, dvy)
 //! sandy.heat(x, y, radius, degrees)     // negative cools
+//! sandy.ground({ through: ["Wood"] }, (ground) => { ... })
+//! sandy.shoot({ from: [x0, y0], to: [x1, y1], head: "Stone", blast: 20 })
 //! sandy.noise({ seed: 1, frequency: 0.01, octaves: 4 })
 //! sandy.width, sandy.height             // the grid, in cells
 //! ```
 //!
-//! Materials, brushes, tools and worlds go by name. Registering a name that
-//! already exists replaces the old entry in place, which is what makes
-//! dropping a file on the window a second time a reload, and lets a plugin
-//! retune a built-in material or brush. Each load is a module of its own, so
-//! a `const` at the top of a plugin does not clash with itself on reload.
+//! Materials, brushes, tools, worlds and events go by name. Registering a
+//! name that already exists replaces the old entry in place, which is what
+//! makes dropping a file on the window a second time a reload, and lets a
+//! plugin retune a built-in material or brush. Each load is a module of its
+//! own, so a `const` at the top of a plugin does not clash with itself on
+//! reload.
 //!
 //! A brush and a tool are the same thing to this module, a function called
 //! once a frame while the mouse is held (see [`Kind`]). The difference is what
@@ -63,10 +74,22 @@
 //! [`crate::materials`]). What it can do is what the built-in materials do:
 //! fill in the properties and the reaction rules. A tool is different. It runs
 //! on the CPU once a frame, at cursor rate, so a real JavaScript function is
-//! fine there. Even so, the function is not handed the simulation.
-//! `sandy.paint`, `sandy.wind` and `sandy.heat` queue a [`Command`], and the app drains the
-//! queue and applies it once the script has returned, so the script engine and
-//! the GPU state never have to know about each other.
+//! fine there, and so is an event, which runs once a tick. Even so, the
+//! function is not handed the simulation. `sandy.paint`, `sandy.wind`,
+//! `sandy.heat` and the rest queue a [`Command`], and the queue is drained
+//! and applied once the script has returned (see
+//! [`Plugins::apply_commands`]), so the script engine and the GPU state
+//! never have to know about each other.
+//!
+//! That goes for the one thing a script can ask about the world as well.
+//! `sandy.ground` queues the question like any other command, and the answer
+//! is handed to the function the script gave with it once the queue is
+//! drained. Nothing else is ever read back for a script: the world lives on
+//! the GPU, and reading it means waiting for the GPU, which a click can
+//! afford and a tick cannot. So what an event does tick after tick it does
+//! blind, and the commands are made to suit that: a fill that only goes
+//! over the materials it names, and a projectile that the GPU itself stops
+//! when it runs into something (see [`crate::sim::Simulation::shoot`]).
 //!
 //! A world is the same idea at a larger scale. Its `generate` function paints
 //! into a [`Canvas`] in main memory, and when it returns the whole grid goes
@@ -109,14 +132,19 @@ use rquickjs::{
     Module, Object, Persistent, Runtime, Type, Value,
 };
 
-use crate::materials::{Look, MaterialId, MaterialInfo, Registry, Rule};
-use crate::sim::{Grid, Simulation};
+use crate::materials::{EMPTY, Look, MaterialId, MaterialInfo, Registry, Rule};
+use crate::sim::{Cut, Grid, Shot, Simulation};
 use crate::worldgen::{Canvas, Noise};
 
 /// The widest brush a script can ask for, in cells. The paint and gust kernels
 /// are dispatched over the brush's bounding square, so an unbounded radius
 /// would be an unbounded amount of GPU work for one call.
 const MAX_RADIUS: i32 = 512;
+
+/// The biggest projectile a script can shoot, as the radius of its blob in
+/// cells. The blob is moved by a single GPU thread a cell at a time (see
+/// [`crate::kernels::fly`]), so it has to stay small.
+const MAX_HEAD: i32 = 16;
 
 /// Where the user's own plugins are looked for at startup, relative to the
 /// working directory. Every `.js` file in it is loaded, in name order, after
@@ -167,6 +195,11 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("glass.js", include_str!("plugins/glass.js")),
     // The torch and the frost name nothing: they only heat and cool.
     ("torch.js", include_str!("plugins/torch.js")),
+    // The disasters name fire, wood, leaves and salt water, and the panel
+    // lists their tools in this order.
+    ("meteor.js", include_str!("plugins/meteor.js")),
+    ("tsunami.js", include_str!("plugins/tsunami.js")),
+    ("gammaray.js", include_str!("plugins/gammaray.js")),
     // The worlds only name materials when they are generated, so they could
     // go anywhere, but the panel lists them in this order.
     ("worlds.js", include_str!("plugins/worlds.js")),
@@ -194,7 +227,7 @@ impl Kind {
 }
 
 /// Something a script asked the world to do, waiting for the app to do it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// Stamp a disk of a material, as the brush does.
     Paint {
@@ -219,12 +252,57 @@ pub enum Command {
         radius: i32,
         degrees: f32,
     },
+    /// Fill a rectangle, both corners included. With `over`, only the cells
+    /// holding one of those materials are filled, and with `cut`, only the
+    /// part of the rectangle to one side of a slanting line.
+    Fill {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        material: MaterialId,
+        over: Option<Vec<MaterialId>>,
+        cut: Option<Cut>,
+    },
+    /// Fly a projectile along one leg of its flight; see
+    /// [`Simulation::shoot`].
+    Shoot(Shot),
+    /// Find where the ground starts in every column, looking through the
+    /// materials in `through`, and hand the answer to the function the
+    /// script gave, which is kept under `reply` until then.
+    Survey {
+        through: Vec<MaterialId>,
+        reply: u64,
+    },
 }
 
 impl Command {
-    /// Do it to the world.
-    pub fn apply(self, sim: &mut Simulation) {
+    /// Do it to the world. A survey is the one command this cannot finish,
+    /// since its other half is a call back into the script; see
+    /// [`Plugins::apply_commands`], which is what everything but a test
+    /// should go through.
+    fn apply(self, sim: &mut Simulation) {
         match self {
+            Command::Fill {
+                x0,
+                y0,
+                x1,
+                y1,
+                material,
+                over,
+                cut,
+            } => match (over, cut) {
+                (None, None) => sim.fill(x0, y0, x1, y1, material),
+                (Some(over), cut) => sim.fill_over((x0, y0), (x1, y1), material, &over, cut),
+                // A cut with nothing said about what to go over goes over
+                // everything, as a plain fill does.
+                (None, cut) => {
+                    let all: Vec<MaterialId> = (0..=MaterialId::MAX).collect();
+                    sim.fill_over((x0, y0), (x1, y1), material, &all, cut);
+                }
+            },
+            Command::Shoot(shot) => sim.shoot(&shot),
+            Command::Survey { .. } => {}
             Command::Paint {
                 x,
                 y,
@@ -273,6 +351,7 @@ pub struct Report {
     pub brushes: usize,
     pub tools: usize,
     pub worlds: usize,
+    pub events: usize,
 }
 
 impl fmt::Display for Report {
@@ -286,12 +365,13 @@ impl fmt::Display for Report {
         };
         write!(
             f,
-            "{}, {}, {}, {}, {}",
+            "{}, {}, {}, {}, {}, {}",
             count(self.materials, "material", "materials"),
             count(self.rules, "rule", "rules"),
             count(self.brushes, "brush", "brushes"),
             count(self.tools, "tool", "tools"),
-            count(self.worlds, "world", "worlds")
+            count(self.worlds, "world", "worlds"),
+            count(self.events, "event", "events")
         )
     }
 }
@@ -304,7 +384,43 @@ type Callback = Persistent<Function<'static>>;
 struct PluginTool {
     name: String,
     on_drag: Callback,
+    /// The letter that picks it from the keyboard, in upper case. Only a
+    /// tool can have one.
+    key: Option<char>,
 }
+
+/// An event a script registered: something that goes on by itself, a tick at
+/// a time.
+struct PluginEvent {
+    name: String,
+    /// Called before every tick of the world.
+    on_tick: Callback,
+    /// Called when the world has been cleared or replaced, so whatever the
+    /// event had under way can be dropped with the world it was in.
+    on_clear: Option<Callback>,
+    /// It threw. It has been reported, and it is not called again until it
+    /// is registered again, so a mistake in it shows once and not sixty
+    /// times a second.
+    failed: bool,
+}
+
+/// The two things an event is called for.
+#[derive(Clone, Copy)]
+enum Hook {
+    Tick,
+    Clear,
+}
+
+/// The letters the game has shortcuts of its own on, which a tool cannot ask
+/// for. They are the ones `handle_key` in `app.rs` answers to.
+pub const TAKEN_KEYS: &str = "CFGHRSVWXZ";
+
+/// How many times over the queue is drained in one go. Answering a
+/// `sandy.ground` runs a script, which may queue more, and that is drained
+/// too, but a script that asks again from inside every answer would never
+/// let the frame end. Whatever is left after this many rounds waits for the
+/// next time.
+const REPLY_ROUNDS: usize = 4;
 
 /// A world preset a script registered: a name for the panel, the function
 /// that paints it, and the temperature its air is at, if it said.
@@ -322,7 +438,19 @@ struct Shared {
     brushes: Vec<PluginTool>,
     tools: Vec<PluginTool>,
     worlds: Vec<PluginWorld>,
+    events: Vec<PluginEvent>,
     commands: Vec<Command>,
+    /// The functions waiting for an answer from the world, each under the
+    /// number its [`Command::Survey`] carries.
+    replies: Vec<(u64, Callback)>,
+    /// The number the next of those gets.
+    next_reply: u64,
+    /// The [`Simulation::epoch`] the events last saw. When the world's has
+    /// moved on, it was cleared or replaced, and they are told.
+    epoch: u32,
+    /// How many ticks the events have been called for, which is what an
+    /// event is handed as `tick`.
+    tick: u64,
     /// The world being generated, while a world's `generate` function is
     /// running, and nothing the rest of the time. See [`Plugins::generate`].
     canvas: Option<Canvas>,
@@ -376,19 +504,99 @@ fn register<'js>(
     }
     let on_drag: Function = required(ctx, spec, "onDrag")?;
     let on_drag = Persistent::save(ctx, on_drag);
+    let key: Option<String> = field(ctx, spec, "key")?;
     let mut shared = shared.borrow_mut();
+    let key = match key {
+        Some(key) => Some(shortcut(ctx, &shared, kind, &name, &key)?),
+        None => None,
+    };
     let list = shared.list_mut(kind);
     match list
         .iter_mut()
         .find(|entry| entry.name.eq_ignore_ascii_case(&name))
     {
-        Some(entry) => entry.on_drag = on_drag,
-        None => list.push(PluginTool { name, on_drag }),
+        Some(entry) => {
+            entry.on_drag = on_drag;
+            entry.key = key;
+        }
+        None => list.push(PluginTool { name, on_drag, key }),
     }
     match kind {
         Kind::Brush => shared.report.brushes += 1,
         Kind::Tool => shared.report.tools += 1,
     }
+    Ok(())
+}
+
+/// The `key` a tool asked for, as the letter the app will look it up by. It
+/// has to be one letter, and one that nothing else answers to: not the game,
+/// and not another tool.
+fn shortcut(
+    ctx: &Ctx<'_>,
+    shared: &Shared,
+    kind: Kind,
+    name: &str,
+    key: &str,
+) -> rquickjs::Result<char> {
+    if kind != Kind::Tool {
+        return Err(fail(ctx, "only a tool can have a 'key'"));
+    }
+    let mut letters = key.chars();
+    let letter = match (letters.next(), letters.next()) {
+        (Some(letter), None) if letter.is_ascii_alphabetic() => letter.to_ascii_uppercase(),
+        _ => {
+            return Err(fail(
+                ctx,
+                format!("'key' should be one letter, like \"M\", not \"{key}\""),
+            ));
+        }
+    };
+    if TAKEN_KEYS.contains(letter) {
+        return Err(fail(ctx, format!("the game already uses the {letter} key")));
+    }
+    if let Some(other) = shared
+        .tools
+        .iter()
+        .find(|entry| entry.key == Some(letter) && !entry.name.eq_ignore_ascii_case(name))
+    {
+        return Err(fail(
+            ctx,
+            format!("the {letter} key already picks the {} tool", other.name),
+        ));
+    }
+    Ok(letter)
+}
+
+/// `sandy.event`: the same registration once more, for something that runs
+/// by itself. A name already in the list is replaced in place, which also
+/// gives an event that failed another go.
+fn register_event<'js>(
+    ctx: &Ctx<'js>,
+    shared: &Rc<RefCell<Shared>>,
+    spec: &Object<'js>,
+) -> rquickjs::Result<()> {
+    let name: String = required(ctx, spec, "name")?;
+    if name.trim().is_empty() {
+        return Err(fail(ctx, "an event needs a name"));
+    }
+    let on_tick: Function = required(ctx, spec, "onTick")?;
+    let on_clear: Option<Function> = field(ctx, spec, "onClear")?;
+    let event = PluginEvent {
+        name,
+        on_tick: Persistent::save(ctx, on_tick),
+        on_clear: on_clear.map(|on_clear| Persistent::save(ctx, on_clear)),
+        failed: false,
+    };
+    let mut shared = shared.borrow_mut();
+    match shared
+        .events
+        .iter_mut()
+        .find(|entry| entry.name.eq_ignore_ascii_case(&event.name))
+    {
+        Some(entry) => *entry = event,
+        None => shared.events.push(event),
+    }
+    shared.report.events += 1;
     Ok(())
 }
 
@@ -581,6 +789,8 @@ impl Drop for Plugins {
         shared.brushes.clear();
         shared.tools.clear();
         shared.worlds.clear();
+        shared.events.clear();
+        shared.replies.clear();
     }
 }
 
@@ -600,7 +810,12 @@ impl Plugins {
             brushes: Vec::new(),
             tools: Vec::new(),
             worlds: Vec::new(),
+            events: Vec::new(),
             commands: Vec::new(),
+            replies: Vec::new(),
+            next_reply: 0,
+            epoch: 0,
+            tick: 0,
             canvas: None,
             generation: 0,
             report: Report::default(),
@@ -889,9 +1104,188 @@ impl Plugins {
     }
 
     /// Everything scripts have asked the world to do since this was last
-    /// called, in order.
-    pub fn take_commands(&mut self) -> Vec<Command> {
+    /// called, in order, taken off the queue without being done: how a test
+    /// looks at what a script asked for. [`Plugins::apply_commands`] is what
+    /// does it.
+    #[cfg(test)]
+    fn take_commands(&mut self) -> Vec<Command> {
         std::mem::take(&mut self.shared.borrow_mut().commands)
+    }
+
+    /// Do everything scripts have asked the world to do since this was last
+    /// called, in order. A `sandy.ground` is answered here, by calling the
+    /// function the script gave with it, and whatever that asks for is done
+    /// as well. The error, if there is one, is the first of those functions
+    /// to fail; the rest of the queue is still done.
+    pub fn apply_commands(&mut self, sim: &mut Simulation) -> Result<(), String> {
+        self.context.with(|ctx| self.apply_commands_in(&ctx, sim))
+    }
+
+    /// [`Plugins::apply_commands`], from inside the engine.
+    pub(crate) fn apply_commands_in(
+        &self,
+        ctx: &Ctx<'_>,
+        sim: &mut Simulation,
+    ) -> Result<(), String> {
+        let mut first = None;
+        for _ in 0..REPLY_ROUNDS {
+            let commands = std::mem::take(&mut self.shared.borrow_mut().commands);
+            if commands.is_empty() {
+                break;
+            }
+            for command in commands {
+                let Command::Survey { through, reply } = command else {
+                    command.apply(sim);
+                    continue;
+                };
+                // The function comes off the list before it is called, so
+                // the borrow is over and it is called once whatever happens.
+                let callback = {
+                    let mut shared = self.shared.borrow_mut();
+                    shared
+                        .replies
+                        .iter()
+                        .position(|(id, _)| *id == reply)
+                        .map(|index| shared.replies.swap_remove(index).1)
+                };
+                let Some(callback) = callback else {
+                    continue;
+                };
+                let answered = sim.read_ground(&through).and_then(|ground| {
+                    callback
+                        .restore(ctx)
+                        .and_then(|callback| callback.call::<_, ()>((ground,)))
+                        .map_err(|err| describe(ctx, err))
+                });
+                if let Err(err) = answered {
+                    first.get_or_insert(err);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// The letter that picks each tool from the keyboard, for the ones that
+    /// asked for one, in the order of [`Plugins::names`].
+    pub fn tool_keys(&self) -> Vec<Option<char>> {
+        self.shared
+            .borrow()
+            .tools
+            .iter()
+            .map(|entry| entry.key)
+            .collect()
+    }
+
+    /// Which tool the letter `key` picks, in either case, if any does.
+    pub fn tool_for_key(&self, key: char) -> Option<usize> {
+        let key = key.to_ascii_uppercase();
+        self.shared
+            .borrow()
+            .tools
+            .iter()
+            .position(|entry| entry.key == Some(key))
+    }
+
+    /// The names of the events scripts have registered, in the order they
+    /// were added.
+    #[cfg(test)]
+    fn event_names(&self) -> Vec<String> {
+        self.shared
+            .borrow()
+            .events
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    /// Tell the events if the world has been cleared or replaced since they
+    /// were last told, so that what they had under way goes with it. A tick
+    /// does this itself. It is also worth doing before a tool is used, so
+    /// that a tool used on a fresh world while it is paused does not have
+    /// what it started thrown out when the world runs again.
+    pub fn notice(&mut self, sim: &Simulation) -> Result<(), String> {
+        self.context.with(|ctx| self.notice_in(&ctx, sim))
+    }
+
+    /// [`Plugins::notice`], from inside the engine.
+    pub(crate) fn notice_in(&self, ctx: &Ctx<'_>, sim: &Simulation) -> Result<(), String> {
+        let epoch = sim.epoch();
+        let before = std::mem::replace(&mut self.shared.borrow_mut().epoch, epoch);
+        if before == epoch {
+            return Ok(());
+        }
+        self.call_events(ctx, Hook::Clear)
+    }
+
+    /// One tick of the world, with the events run first: this is how the
+    /// world is stepped whenever there are plugins about, in place of
+    /// [`Simulation::step`]. Each event's `onTick` is called, what they and
+    /// anything before them queued is done, and then the world moves.
+    ///
+    /// The world moves whatever the scripts did. An event that throws is
+    /// switched off until it is registered again, and the error that comes
+    /// back is the first one of this tick, for the panel.
+    pub fn step(&mut self, sim: &mut Simulation) -> Result<(), String> {
+        self.context.with(|ctx| self.step_in(&ctx, sim))
+    }
+
+    /// [`Plugins::step`], from inside the engine.
+    pub(crate) fn step_in(&self, ctx: &Ctx<'_>, sim: &mut Simulation) -> Result<(), String> {
+        let cleared = self.notice_in(ctx, sim);
+        let ticked = self.call_events(ctx, Hook::Tick);
+        self.shared.borrow_mut().tick += 1;
+        let applied = self.apply_commands_in(ctx, sim);
+        sim.step();
+        cleared.and(ticked).and(applied)
+    }
+
+    /// Call every event that has not failed, for a tick or for a cleared
+    /// world. One that throws is marked as failed, and the first error is
+    /// what comes back, once the rest have had their turn.
+    fn call_events(&self, ctx: &Ctx<'_>, hook: Hook) -> Result<(), String> {
+        // The functions are cloned out so the borrow is released before any
+        // is called, as for a tool.
+        let (tick, calls) = {
+            let shared = self.shared.borrow();
+            let calls: Vec<(usize, Callback)> = shared
+                .events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| !event.failed)
+                .filter_map(|(index, event)| {
+                    let callback = match hook {
+                        Hook::Tick => Some(event.on_tick.clone()),
+                        Hook::Clear => event.on_clear.clone(),
+                    };
+                    callback.map(|callback| (index, callback))
+                })
+                .collect();
+            (shared.tick, calls)
+        };
+        let mut first = None;
+        for (index, callback) in calls {
+            let result = (|| -> rquickjs::Result<()> {
+                let callback = callback.restore(ctx)?;
+                match hook {
+                    Hook::Tick => {
+                        let e = Object::new(ctx.clone())?;
+                        e.set("tick", tick as f64)?;
+                        callback.call::<_, ()>((e,))
+                    }
+                    Hook::Clear => callback.call::<_, ()>(()),
+                }
+            })();
+            if let Err(err) = result {
+                let err = describe(ctx, err);
+                let mut shared = self.shared.borrow_mut();
+                // Events are only ever added or replaced in place, so the
+                // index still points at the one that was called.
+                let event = &mut shared.events[index];
+                event.failed = true;
+                first.get_or_insert(format!("the {} event failed: {err}", event.name));
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 }
 
@@ -997,6 +1391,14 @@ fn install_sandy<'js>(ctx: &Ctx<'js>, shared: &Rc<RefCell<Shared>>) -> rquickjs:
         })?,
     )?;
 
+    let s = shared.clone();
+    sandy.set(
+        "event",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, spec: Object<'js>| {
+            register_event(&ctx, &s, &spec)
+        })?,
+    )?;
+
     sandy.set(
         "noise",
         Function::new(
@@ -1066,6 +1468,90 @@ fn install_sandy<'js>(ctx: &Ctx<'js>, shared: &Rc<RefCell<Shared>>) -> rquickjs:
                 });
             },
         )?,
+    )?;
+
+    // A rectangle, corners rounded down as a world's own `fill` rounds
+    // them. The last argument is optional and narrows it: a list of
+    // materials is the ones to go over, and an object can say that as
+    // `over` and cut the rectangle along a line as well; see `fill_options`.
+    let s = shared.clone();
+    sandy.set(
+        "fill",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  x0: f64,
+                  y0: f64,
+                  x1: f64,
+                  y1: f64,
+                  material: Value<'js>,
+                  options: Opt<Value<'js>>| {
+                let mut shared = s.borrow_mut();
+                let material = resolve(&ctx, &shared.registry, &material, "material")?;
+                let (over, cut) = match options.0.filter(|options| !options.type_of().is_void()) {
+                    Some(options) => fill_options(&ctx, &shared.registry, options)?,
+                    None => (None, None),
+                };
+                shared.commands.push(Command::Fill {
+                    x0: near(cell(x0)),
+                    y0: near(cell(y0)),
+                    x1: near(cell(x1)),
+                    y1: near(cell(y1)),
+                    material,
+                    over,
+                    cut,
+                });
+                Ok::<(), Error>(())
+            },
+        )?,
+    )?;
+
+    // Where the ground is. The answer cannot be given on the spot, since
+    // the script is never handed the world, so it goes to a function, which
+    // is called once the queue is drained: `sandy.ground(spec, reply)`, or
+    // just `sandy.ground(reply)`.
+    let s = shared.clone();
+    sandy.set(
+        "ground",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, first: Value<'js>, second: Opt<Value<'js>>| {
+                let (spec, reply) = match second.0 {
+                    Some(second) => (first.into_object(), second),
+                    None => (None, first),
+                };
+                let Some(reply) = reply.into_function() else {
+                    return Err(fail(
+                        &ctx,
+                        "sandy.ground needs a function to hand the ground to",
+                    ));
+                };
+                let mut shared = s.borrow_mut();
+                let through = match spec {
+                    Some(spec) => match field::<Value>(&ctx, &spec, "through")? {
+                        Some(through) => materials(&ctx, &shared.registry, through, "through")?,
+                        None => Vec::new(),
+                    },
+                    None => Vec::new(),
+                };
+                let id = shared.next_reply;
+                shared.next_reply += 1;
+                shared.replies.push((id, Persistent::save(&ctx, reply)));
+                shared.commands.push(Command::Survey { through, reply: id });
+                Ok::<(), Error>(())
+            },
+        )?,
+    )?;
+
+    let s = shared.clone();
+    sandy.set(
+        "shoot",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, spec: Object<'js>| {
+            let mut shared = s.borrow_mut();
+            let shot = shot_from(&ctx, &shared.registry, &spec)?;
+            shared.commands.push(Command::Shoot(shot));
+            Ok::<(), Error>(())
+        })?,
     )?;
 
     ctx.globals().set("sandy", sandy)?;
@@ -1323,6 +1809,167 @@ pub(crate) fn resolve(
     }
 }
 
+/// A list of materials a script gave, each by name or by id.
+fn materials<'js>(
+    ctx: &Ctx<'js>,
+    registry: &Registry,
+    value: Value<'js>,
+    what: &str,
+) -> rquickjs::Result<Vec<MaterialId>> {
+    let Some(list) = value.into_array() else {
+        return Err(fail(
+            ctx,
+            format!("'{what}' should be a list of materials, like [\"Empty\", \"Water\"]"),
+        ));
+    };
+    list.iter::<Value>()
+        .map(|entry| resolve(ctx, registry, &entry?, what))
+        .collect()
+}
+
+/// What `sandy.fill` was given after the material, as the materials to go
+/// over and the line to cut along. A list is the materials. An object may
+/// have that list as `over`, and a line as `below` or `above`: two places,
+/// `[[x, y], [x, y]]`, with only the part of the rectangle on or under the
+/// line through them filled, or only the part on or over it.
+fn fill_options<'js>(
+    ctx: &Ctx<'js>,
+    registry: &Registry,
+    options: Value<'js>,
+) -> rquickjs::Result<(Option<Vec<MaterialId>>, Option<Cut>)> {
+    if options.is_array() {
+        return Ok((Some(materials(ctx, registry, options, "over")?), None));
+    }
+    let Some(spec) = options.as_object() else {
+        return Err(fail(
+            ctx,
+            "what comes after the material should be a list of materials to fill over, \
+             or an object with 'over', 'below' or 'above'",
+        ));
+    };
+    let over = match field::<Value>(ctx, spec, "over")? {
+        Some(over) => Some(materials(ctx, registry, over, "over")?),
+        None => None,
+    };
+    let below = line(ctx, spec, "below", true)?;
+    let above = line(ctx, spec, "above", false)?;
+    if below.is_some() && above.is_some() {
+        return Err(fail(
+            ctx,
+            "a fill is cut 'below' a line or 'above' it, not both",
+        ));
+    }
+    Ok((over, below.or(above)))
+}
+
+/// A line a spec may give as two places, `[[x, y], [x, y]]`, as a cut that
+/// keeps the side `below` says. It has to lean one way or the other, or lie
+/// flat: an upright line has no above or below.
+fn line<'js>(
+    ctx: &Ctx<'js>,
+    spec: &Object<'js>,
+    key: &str,
+    below: bool,
+) -> rquickjs::Result<Option<Cut>> {
+    let Some(ends) = field::<Vec<Vec<f64>>>(ctx, spec, key)? else {
+        return Ok(None);
+    };
+    let place = |end: &Vec<f64>| match end[..] {
+        [x, y] => Some((near(cell(x + 0.5)), near(cell(y + 0.5)))),
+        _ => None,
+    };
+    let (from, to) = match &ends[..] {
+        [from, to] => (place(from), place(to)),
+        _ => (None, None),
+    };
+    let (Some(from), Some(to)) = (from, to) else {
+        return Err(fail(
+            ctx,
+            format!("'{key}' should be a line through two places, like [[0, 10], [50, 40]]"),
+        ));
+    };
+    if from.0 == to.0 {
+        return Err(fail(
+            ctx,
+            format!("'{key}' cannot be an upright line: its two places are in the same column"),
+        ));
+    }
+    Ok(Some(Cut { from, to, below }))
+}
+
+/// A cell coordinate brought within reach of the grid, so that arithmetic on
+/// it in a kernel cannot overflow whatever a script passed. Anything this
+/// moves was far off the grid and still is.
+fn near(v: i64) -> i32 {
+    const FAR: i64 = 1 << 20;
+    v.clamp(-FAR, FAR) as i32
+}
+
+/// A place a script gave as `[x, y]`, to the nearest cell.
+fn point<'js>(ctx: &Ctx<'js>, spec: &Object<'js>, key: &str) -> rquickjs::Result<(i32, i32)> {
+    let pair: Vec<f64> = required(ctx, spec, key)?;
+    match pair[..] {
+        [x, y] => Ok((near(cell(x + 0.5)), near(cell(y + 0.5)))),
+        _ => Err(fail(
+            ctx,
+            format!("'{key}' should be a place, like [10, 20]"),
+        )),
+    }
+}
+
+/// A material a spec may name, or `default` if it does not.
+fn material_or<'js>(
+    ctx: &Ctx<'js>,
+    registry: &Registry,
+    spec: &Object<'js>,
+    key: &str,
+    default: MaterialId,
+) -> rquickjs::Result<MaterialId> {
+    let value: Value<'js> = spec.get(key)?;
+    if value.type_of().is_void() {
+        Ok(default)
+    } else {
+        resolve(ctx, registry, &value, key)
+    }
+}
+
+/// The spec `sandy.shoot` is given, as the [`Shot`] it asks for. Only the two
+/// ends of the leg and what the projectile is made of have to be there. Left
+/// out, the projectile is a single cell, leaves nothing behind, and stops
+/// where it hits without a blast.
+fn shot_from<'js>(
+    ctx: &Ctx<'js>,
+    registry: &Registry,
+    spec: &Object<'js>,
+) -> rquickjs::Result<Shot> {
+    let radius: f64 = optional(ctx, spec, "radius", 0.0)?;
+    let blast: f64 = optional(ctx, spec, "blast", 0.0)?;
+    let blast = clamp_radius(blast);
+    // The heart of the blast is only there if the script said what it is
+    // made of, and is half the blast across unless it said how big as well.
+    let core: Value<'js> = spec.get("core")?;
+    let (core, core_radius) = if core.type_of().is_void() {
+        (EMPTY, -1)
+    } else {
+        let core = resolve(ctx, registry, &core, "core")?;
+        let size: f64 = optional(ctx, spec, "coreRadius", f64::from(blast) / 2.0)?;
+        (core, clamp_radius(size).min(blast))
+    };
+    let push: f64 = optional(ctx, spec, "push", 0.0)?;
+    Ok(Shot {
+        from: point(ctx, spec, "from")?,
+        to: point(ctx, spec, "to")?,
+        head: resolve(ctx, registry, &spec.get("head")?, "head")?,
+        radius: clamp_radius(radius).min(MAX_HEAD),
+        trail: material_or(ctx, registry, spec, "trail", EMPTY)?,
+        blast,
+        core,
+        core_radius,
+        shell: material_or(ctx, registry, spec, "shell", EMPTY)?,
+        push: if push.is_finite() { push as f32 } else { 0.0 },
+    })
+}
+
 fn look_from(ctx: &Ctx<'_>, name: Option<String>) -> rquickjs::Result<Look> {
     match name.as_deref().map(str::to_ascii_lowercase).as_deref() {
         None | Some("ortho") => Ok(Look::Ortho),
@@ -1463,11 +2110,12 @@ mod tests {
                 brushes: 0,
                 tools: 0,
                 worlds: 0,
+                events: 0,
             }
         );
         assert_eq!(
             report.to_string(),
-            "1 material, 1 rule, 0 brushes, 0 tools, 0 worlds"
+            "1 material, 1 rule, 0 brushes, 0 tools, 0 worlds, 0 events"
         );
 
         let registry = plugins.registry();
@@ -1696,6 +2344,247 @@ mod tests {
     }
 
     #[test]
+    fn a_fill_a_shot_and_a_survey_are_queued_as_they_were_asked_for() {
+        let mut plugins = Plugins::new();
+        plugins
+            .load(
+                "asks.js",
+                r#"
+                sandy.fill(10.9, 20.2, 30, 40, "Water");
+                sandy.fill(0, 0, 5, 5, "Sand", ["Empty", "water"]);
+                sandy.fill(0, 0, 50, 50, "Stone", { over: ["Empty"], below: [[0, 10], [50, 40]] });
+                sandy.fill(0, 0, 50, 50, "Empty", { above: [[50, 40.4], [0, 9.6]] });
+                sandy.shoot({ from: [5, 0], to: [8.6, 4.4], head: "Stone" });
+                sandy.shoot({ from: [5, 0], to: [8, 4], head: "Stone", radius: 400,
+                              trail: "Sand", blast: 20, core: "Lava", shell: "Water", push: 3 });
+                sandy.shoot({ from: [5, 0], to: [8, 4], head: "Stone",
+                              blast: 20, core: "Lava", coreRadius: 99 });
+                sandy.ground({ through: ["Soil"] }, (ground) => {});
+                sandy.ground((ground) => {});
+                "#,
+            )
+            .unwrap();
+        let shot = Shot {
+            from: (5, 0),
+            to: (9, 4),
+            head: STONE,
+            radius: 0,
+            trail: EMPTY,
+            blast: 0,
+            core: EMPTY,
+            core_radius: -1,
+            shell: EMPTY,
+            push: 0.0,
+        };
+        assert_eq!(
+            plugins.take_commands(),
+            [
+                // Corners are rounded down, as a world's own fill does.
+                Command::Fill {
+                    x0: 10,
+                    y0: 20,
+                    x1: 30,
+                    y1: 40,
+                    material: WATER,
+                    over: None,
+                    cut: None,
+                },
+                Command::Fill {
+                    x0: 0,
+                    y0: 0,
+                    x1: 5,
+                    y1: 5,
+                    material: SAND,
+                    over: Some(vec![EMPTY, WATER]),
+                    cut: None,
+                },
+                Command::Fill {
+                    x0: 0,
+                    y0: 0,
+                    x1: 50,
+                    y1: 50,
+                    material: STONE,
+                    over: Some(vec![EMPTY]),
+                    cut: Some(Cut {
+                        from: (0, 10),
+                        to: (50, 40),
+                        below: true,
+                    }),
+                },
+                // The ends of a line go to the nearest cell.
+                Command::Fill {
+                    x0: 0,
+                    y0: 0,
+                    x1: 50,
+                    y1: 50,
+                    material: EMPTY,
+                    over: None,
+                    cut: Some(Cut {
+                        from: (50, 40),
+                        to: (0, 10),
+                        below: false,
+                    }),
+                },
+                // Nothing but the ends and the head: a single cell that
+                // stops where it hits.
+                Command::Shoot(shot),
+                // The head is kept small, and the heart of the blast is
+                // half of it unless the script says.
+                Command::Shoot(Shot {
+                    to: (8, 4),
+                    radius: MAX_HEAD,
+                    trail: SAND,
+                    blast: 20,
+                    core: LAVA,
+                    core_radius: 10,
+                    shell: WATER,
+                    push: 3.0,
+                    ..shot
+                }),
+                // And never bigger than the blast.
+                Command::Shoot(Shot {
+                    to: (8, 4),
+                    blast: 20,
+                    core: LAVA,
+                    core_radius: 20,
+                    ..shot
+                }),
+                Command::Survey {
+                    through: vec![SOIL],
+                    reply: 0,
+                },
+                Command::Survey {
+                    through: vec![],
+                    reply: 1,
+                },
+            ]
+        );
+
+        // What is wrong with a call is said in the script's terms.
+        for (source, expected) in [
+            (
+                r#"sandy.fill(0, 0, 1, 1, "Water", "Empty")"#,
+                "list of materials to fill over",
+            ),
+            (
+                r#"sandy.fill(0, 0, 1, 1, "Water", ["Mud"])"#,
+                "no material called 'Mud'",
+            ),
+            (
+                r#"sandy.fill(0, 0, 9, 9, "Water", { below: [[3, 0], [3, 9]] })"#,
+                "upright line",
+            ),
+            (
+                r#"sandy.fill(0, 0, 9, 9, "Water", { below: [[0, 0]] })"#,
+                "a line through two places",
+            ),
+            (
+                r#"sandy.fill(0, 0, 9, 9, "Water",
+                              { below: [[0, 0], [9, 9]], above: [[0, 0], [9, 9]] })"#,
+                "not both",
+            ),
+            (
+                r#"sandy.shoot({ from: [0, 0], to: [1], head: "Stone" })"#,
+                "'to' should be a place",
+            ),
+            (
+                r#"sandy.shoot({ from: [0, 0], to: [1, 1] })"#,
+                "'head' is required",
+            ),
+            (r#"sandy.ground({ through: ["Soil"] })"#, "needs a function"),
+        ] {
+            let err = plugins.load("wrong.js", source).unwrap_err();
+            assert!(err.contains(expected), "{source}: {err}");
+        }
+        assert!(plugins.take_commands().is_empty());
+    }
+
+    #[test]
+    fn a_tool_can_ask_for_a_key_that_nothing_else_has() {
+        let mut plugins = Plugins::new();
+        let report = plugins
+            .load(
+                "keys.js",
+                r#"
+                sandy.tool({ name: "Plain", onDrag: (t) => {} });
+                sandy.tool({ name: "Meteor", key: "m", onDrag: (t) => {} });
+                sandy.event({ name: "Meteor", onTick: (e) => {} });
+                "#,
+            )
+            .unwrap();
+        assert_eq!((report.tools, report.events), (2, 1));
+        assert_eq!(plugins.event_names(), ["Meteor"]);
+        assert_eq!(plugins.tool_keys(), [None, Some('M')]);
+        assert_eq!(plugins.tool_for_key('M'), Some(1));
+        assert_eq!(plugins.tool_for_key('m'), Some(1), "in either case");
+        assert_eq!(plugins.tool_for_key('Q'), None);
+
+        // Loading it again is the same tool keeping its key, not a clash
+        // with itself, and it can change key or give it up.
+        plugins
+            .load(
+                "keys.js",
+                r#"sandy.tool({ name: "meteor", key: "M", onDrag: (t) => {} });"#,
+            )
+            .unwrap();
+        assert_eq!(plugins.tool_keys(), [None, Some('M')]);
+        plugins
+            .load(
+                "keys.js",
+                r#"sandy.tool({ name: "Meteor", onDrag: (t) => {} });"#,
+            )
+            .unwrap();
+        assert_eq!(plugins.tool_keys(), [None, None]);
+        plugins
+            .load(
+                "keys.js",
+                r#"sandy.tool({ name: "Meteor", key: "M", onDrag: (t) => {} });"#,
+            )
+            .unwrap();
+
+        for (source, expected) in [
+            (
+                r#"sandy.tool({ name: "Other", key: "M", onDrag: (t) => {} })"#,
+                "the M key already picks the Meteor tool",
+            ),
+            (
+                r#"sandy.tool({ name: "Other", key: "w", onDrag: (t) => {} })"#,
+                "the game already uses the W key",
+            ),
+            (
+                r#"sandy.tool({ name: "Other", key: "MM", onDrag: (t) => {} })"#,
+                "'key' should be one letter",
+            ),
+            (
+                r#"sandy.tool({ name: "Other", key: "7", onDrag: (t) => {} })"#,
+                "'key' should be one letter",
+            ),
+            (
+                r#"sandy.brush({ name: "Other", key: "B", onDrag: (t) => {} })"#,
+                "only a tool can have a 'key'",
+            ),
+            (r#"sandy.event({ name: "Other" })"#, "'onTick' is required"),
+            (
+                r#"sandy.event({ name: " ", onTick: () => {} })"#,
+                "an event needs a name",
+            ),
+        ] {
+            let err = plugins.load("wrong.js", source).unwrap_err();
+            assert!(err.contains(expected), "{source}: {err}");
+        }
+        // None of those left anything behind.
+        assert_eq!(plugins.names(Kind::Tool), ["Plain", "Meteor"]);
+        assert_eq!(plugins.event_names(), ["Meteor"]);
+
+        // Every letter the game answers to is refused.
+        for letter in TAKEN_KEYS.chars() {
+            let source =
+                format!(r#"sandy.tool({{ name: "Other", key: "{letter}", onDrag: (t) => {{}} }})"#);
+            assert!(plugins.load("wrong.js", &source).is_err(), "{letter}");
+        }
+    }
+
+    #[test]
     fn a_broken_script_reports_what_went_wrong_and_the_engine_carries_on() {
         let mut plugins = Plugins::new();
 
@@ -1888,9 +2777,27 @@ mod tests {
             registry.materials()[gas as usize].density > air,
             "the gas is heavier than air, so it sinks"
         );
+        // What the disasters are made of is summoned, never painted.
+        for name in ["Meteor", "Surge"] {
+            let id = registry.find(name).unwrap_or_else(|| panic!("{name}"));
+            assert!(
+                !registry.materials()[id as usize].pickable(),
+                "{name} should be kept out of the picker"
+            );
+        }
         drop(registry);
         assert_eq!(plugins.names(Kind::Brush), ["Disk", "Spray"]);
-        assert_eq!(plugins.names(Kind::Tool), ["Fan", "Torch", "Frost"]);
+        assert_eq!(
+            plugins.names(Kind::Tool),
+            ["Fan", "Torch", "Frost", "Meteor", "Tsunami", "Gamma Ray"]
+        );
+        // The disasters keep the letters they had in Sandy 2, and each has
+        // an event to run it once it has been set off.
+        assert_eq!(
+            plugins.tool_keys(),
+            [None, None, None, Some('M'), Some('T'), Some('Y')]
+        );
+        assert_eq!(plugins.event_names(), ["Meteor", "Tsunami", "Gamma Ray"]);
         assert_eq!(
             plugins.world_names(),
             ["Forest", "Plains", "Ocean", "Desert", "Caverns"]
@@ -1938,6 +2845,118 @@ mod tests {
                 "({x}, {y}) is outside the brush"
             );
         }
+    }
+
+    #[test]
+    fn the_disasters_are_cut_to_the_size_of_the_world() {
+        // On a phone's grid, which is a sixth as wide as the desktop's and
+        // nearly as tall, the same scripts launch a smaller meteor and a
+        // narrower beam. Nothing here needs a world: what the tools and
+        // their events ask for is read off the queue.
+        let mut plugins = Plugins::new();
+        plugins.set_grid(Grid {
+            width: 520,
+            height: 1156,
+        });
+        for (name, source) in BUILTIN {
+            plugins
+                .load(name, source)
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+        }
+        let meteor = plugins.registry().find("Meteor").unwrap();
+        let fire = plugins.registry().find("Fire").unwrap();
+        let tool = |plugins: &Plugins, name: &str| plugins.index_of(Kind::Tool, name).unwrap();
+        let click = |x, y| Stroke {
+            x,
+            y,
+            px: x,
+            py: y,
+            first: true,
+            radius: 5,
+            material: SAND,
+        };
+        let tick = |plugins: &Plugins| {
+            plugins
+                .context
+                .with(|ctx| plugins.call_events(&ctx, Hook::Tick))
+                .unwrap();
+        };
+
+        // A meteor aimed low on the left comes in from the right, as far
+        // over as there is room for, and is a blob one cell in radius.
+        let index = tool(&plugins, "Meteor");
+        plugins.run(Kind::Tool, index, click(100, 800)).unwrap();
+        assert_eq!(
+            plugins.take_commands(),
+            [Command::Paint {
+                x: 519,
+                y: 0,
+                radius: 1,
+                material: meteor
+            }]
+        );
+        // Held down, it launches no more.
+        let held = Stroke {
+            first: false,
+            ..click(100, 800)
+        };
+        plugins.run(Kind::Tool, index, held).unwrap();
+        assert!(plugins.take_commands().is_empty());
+
+        tick(&plugins);
+        let commands = plugins.take_commands();
+        let [Command::Shoot(shot)] = commands[..] else {
+            panic!("one leg of one flight, but queued {commands:?}");
+        };
+        assert_eq!(shot.from, (519, 0));
+        assert!(shot.to.0 < 519 && shot.to.1 > 0, "down and to the left");
+        assert_eq!((shot.head, shot.radius, shot.trail), (meteor, 1, fire));
+        assert_eq!((shot.blast, shot.core, shot.core_radius), (20, LAVA, 9));
+        assert_eq!(shot.shell, fire);
+
+        // The world being cleared calls the flight off.
+        plugins
+            .context
+            .with(|ctx| plugins.call_events(&ctx, Hook::Clear))
+            .unwrap();
+        tick(&plugins);
+        assert!(plugins.take_commands().is_empty());
+
+        // The beam is seven cells either side of its column here, and its
+        // first tick clears from the top of the world down.
+        let index = tool(&plugins, "Gamma Ray");
+        plugins.run(Kind::Tool, index, click(300, 700)).unwrap();
+        assert!(plugins.take_commands().is_empty(), "nothing until it ticks");
+        tick(&plugins);
+        let commands = plugins.take_commands();
+        assert_eq!(
+            commands[0],
+            Command::Fill {
+                x0: 293,
+                y0: 0,
+                x1: 307,
+                y1: 82,
+                material: EMPTY,
+                over: None,
+                cut: None,
+            }
+        );
+        assert!(
+            commands[1..].iter().all(|command| matches!(
+                command,
+                Command::Fill { material, x0, x1, .. }
+                    if *material == fire && *x0 >= 293 && *x1 <= 307
+            )),
+            "the rest is the fire it leaves: {commands:?}"
+        );
+
+        // The wave asks where the ground is before it does anything.
+        let index = tool(&plugins, "Tsunami");
+        plugins.run(Kind::Tool, index, click(100, 600)).unwrap();
+        assert!(matches!(
+            plugins.take_commands()[..],
+            [Command::Survey { .. }]
+        ));
     }
 
     /// How many cells of each material a generated world holds.

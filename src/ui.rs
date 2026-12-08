@@ -235,7 +235,26 @@ pub struct Actions {
 pub struct Names {
     pub brushes: Vec<String>,
     pub tools: Vec<String>,
+    /// The letter that picks each tool from the keyboard, for the tools
+    /// that have one, in the same order as `tools`.
+    pub tool_keys: Vec<Option<char>>,
     pub worlds: Vec<String>,
+}
+
+/// The line of the help that says which letters pick which tools, or
+/// nothing if no tool has a letter: "M picks Meteor, T picks Tsunami."
+fn tool_key_help(names: &Names) -> String {
+    let picks: Vec<String> = names
+        .tools
+        .iter()
+        .zip(&names.tool_keys)
+        .filter_map(|(name, key)| key.map(|key| format!("{key} picks {name}")))
+        .collect();
+    if picks.is_empty() {
+        String::new()
+    } else {
+        format!(" {}.", picks.join(", "))
+    }
 }
 
 /// Build the panel for this frame and report which buttons were hit.
@@ -258,6 +277,7 @@ pub fn draw(
         brushes,
         tools,
         worlds,
+        ..
     } = names;
     let mut actions = Actions::default();
     // Every button is a cell of the same grid, COLUMNS across, so the panel
@@ -511,13 +531,19 @@ pub fn draw(
             let help = if layout.touch {
                 "Drag a finger to draw. Pick Wind and sweep to blow a gust. \
                  Pinch to zoom, and drag two fingers to look around."
+                    .to_string()
             } else {
-                "Hold left mouse to draw. Pick Wind and sweep to blow a gust. \
-                 Scroll or pinch to zoom, drag with the right button to look around, \
-                 F fits the world again. \
-                 Space pauses, . steps a tick, - and = change the speed. \
-                 G builds the world again, R from a new seed. \
-                 S takes a screenshot, V starts and stops a recording."
+                // The tools' letters are the plugins' to give, so that part
+                // of the help is made from what they registered.
+                format!(
+                    "Hold left mouse to draw. Pick Wind and sweep to blow a gust. \
+                     Scroll or pinch to zoom, drag with the right button to look around, \
+                     F fits the world again. \
+                     Space pauses, . steps a tick, - and = change the speed. \
+                     G builds the world again, R from a new seed. \
+                     S takes a screenshot, V starts and stops a recording.{}",
+                    tool_key_help(names)
+                )
             };
             egui::CollapsingHeader::new("Help").show(ui, |ui| {
                 ui.label(RichText::new(help).small().weak());
@@ -661,6 +687,20 @@ mod tests {
         assert_eq!(c.radius, 26, "and one that fits is left alone");
     }
 
+    #[test]
+    fn the_help_lists_the_letters_the_plugins_gave_their_tools() {
+        let mut names = Names {
+            brushes: Vec::new(),
+            tools: vec!["Torch".to_string(), "Meteor".to_string()],
+            tool_keys: vec![None, None],
+            worlds: Vec::new(),
+        };
+        assert_eq!(tool_key_help(&names), "", "no letters, nothing to say");
+        names.tools.push("Tsunami".to_string());
+        names.tool_keys = vec![None, Some('M'), Some('T')];
+        assert_eq!(tool_key_help(&names), " M picks Meteor, T picks Tsunami.");
+    }
+
     /// Draw the panel with no window behind it, a few frames running so
     /// that it has settled on its size, and say what was clicked and where
     /// it ended up.
@@ -669,7 +709,8 @@ mod tests {
         let registry = Registry::builtin();
         let names = Names {
             brushes: vec!["Disk".to_string()],
-            tools: vec!["Torch".to_string()],
+            tools: vec!["Torch".to_string(), "Meteor".to_string()],
+            tool_keys: vec![None, Some('M')],
             worlds: vec!["Forest".to_string()],
         };
         let mut actions = Actions::default();

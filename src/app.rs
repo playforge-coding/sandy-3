@@ -642,7 +642,12 @@ impl App {
                     radius,
                     material,
                 };
-                if let Err(err) = self.plugins.run(kind, index, stroke) {
+                // If the world was cleared or rebuilt since the last tick,
+                // the events hear of it before the tool starts anything new
+                // in it, or what it started would be dropped along with
+                // what was there before.
+                let noticed = self.plugins.notice(&self.state.as_ref().unwrap().sim);
+                if let Err(err) = noticed.and_then(|()| self.plugins.run(kind, index, stroke)) {
                     log::error!("plugin failed: {err}");
                     self.status = err;
                     self.input.drawing = false;
@@ -663,6 +668,7 @@ impl App {
         let names = ui::Names {
             brushes: self.plugins.names(Kind::Brush),
             tools: self.plugins.names(Kind::Tool),
+            tool_keys: self.plugins.tool_keys(),
             worlds: self.plugins.world_names(),
         };
         let now = Instant::now();
@@ -707,12 +713,21 @@ impl App {
                 state.sim.clear();
             }
             // A step is one tick and then stillness, so the world is paused
-            // first if it was running; `update` then adds nothing on top.
+            // first if it was running, and no ticks are due on top of it.
+            let mut ticks = 0;
             if actions.step || std::mem::take(&mut self.input.step) {
                 self.input.controls.paused = true;
-                state.sim.step();
+                ticks = 1;
             }
-            state.update(self.input.controls.rate());
+            ticks += state.ticks_due(self.input.controls.rate());
+            // The plugins' events run with every tick. One that fails says
+            // so on the panel and is switched off, and the world goes on.
+            for _ in 0..ticks {
+                if let Err(err) = self.plugins.step(&mut state.sim) {
+                    log::error!("plugin failed: {err}");
+                    self.status = err;
+                }
+            }
 
             // Copy this frame out if a screenshot or the recording wants it,
             // and pass on whichever earlier ones have finished copying.
@@ -888,7 +903,14 @@ impl App {
             KeyCode::KeyF => c.view.reset(),
             // Colour the world by temperature instead of material.
             KeyCode::KeyH => c.heat = !c.heat,
-            _ => {}
+            // Any other letter may be one a plugin gave to a tool of its
+            // own. The letters above are refused to plugins, as
+            // `plugins::TAKEN_KEYS`, so none of them is shadowed here.
+            other => {
+                if let Some(index) = letter(other).and_then(|key| self.plugins.tool_for_key(key)) {
+                    c.tool = ui::Tool::Plugin(index);
+                }
+            }
         }
     }
 
@@ -978,10 +1000,45 @@ impl App {
         let Some(state) = &mut self.state else {
             return;
         };
-        for command in self.plugins.take_commands() {
-            command.apply(&mut state.sim);
+        if let Err(err) = self.plugins.apply_commands(&mut state.sim) {
+            log::error!("plugin failed: {err}");
+            self.status = err;
         }
     }
+}
+
+/// The letter on a key, for the letter keys, which is what a plugin's tool
+/// is given a shortcut by.
+fn letter(code: KeyCode) -> Option<char> {
+    Some(match code {
+        KeyCode::KeyA => 'A',
+        KeyCode::KeyB => 'B',
+        KeyCode::KeyC => 'C',
+        KeyCode::KeyD => 'D',
+        KeyCode::KeyE => 'E',
+        KeyCode::KeyF => 'F',
+        KeyCode::KeyG => 'G',
+        KeyCode::KeyH => 'H',
+        KeyCode::KeyI => 'I',
+        KeyCode::KeyJ => 'J',
+        KeyCode::KeyK => 'K',
+        KeyCode::KeyL => 'L',
+        KeyCode::KeyM => 'M',
+        KeyCode::KeyN => 'N',
+        KeyCode::KeyO => 'O',
+        KeyCode::KeyP => 'P',
+        KeyCode::KeyQ => 'Q',
+        KeyCode::KeyR => 'R',
+        KeyCode::KeyS => 'S',
+        KeyCode::KeyT => 'T',
+        KeyCode::KeyU => 'U',
+        KeyCode::KeyV => 'V',
+        KeyCode::KeyW => 'W',
+        KeyCode::KeyX => 'X',
+        KeyCode::KeyY => 'Y',
+        KeyCode::KeyZ => 'Z',
+        _ => return None,
+    })
 }
 
 /// Open the window and run until it closes, with `script`, a name and its
@@ -990,7 +1047,8 @@ pub fn run(script: Option<(String, String)>) {
     log::info!(
         "Controls: use the panel, or press 1-9 to pick a material in picker order \
          (1=Sand 2=Stone 3=Water 4=Lava 5=Soil, then the plugin materials)  0/Backspace=Erase  \
-         W=wind tool (sweep to blow a gust)  [ ]=brush size  Space=pause  .=step one tick  \
+         W=wind tool (sweep to blow a gust)  M=meteor  T=tsunami  Y=gamma ray  \
+         [ ]=brush size  Space=pause  .=step one tick  \
          - ==slower/faster  \
          C=clear  G=build the world again  R=build it from a new seed  \
          S=screenshot  V=start/stop recording  \

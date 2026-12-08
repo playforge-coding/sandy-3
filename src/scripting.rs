@@ -484,7 +484,7 @@ pub struct Clock {
     /// The time it is, for the recording.
     now: Instant,
     /// The part of a tick a frame has banked and not yet spent, as
-    /// [`crate::gpu::State::update`] banks real time.
+    /// [`crate::gpu::State::ticks_due`] banks real time.
     accumulator: f64,
 }
 
@@ -652,7 +652,7 @@ impl Host<'_> {
             .load_file_in(ctx, Path::new(path))
             .map_err(|err| fail(ctx, err))?;
         self.sync();
-        self.apply_commands();
+        self.apply_commands(ctx)?;
         Ok(report.to_string())
     }
 
@@ -670,26 +670,39 @@ impl Host<'_> {
 
     /// One tick, and headless a sixtieth of a second of the clock with it.
     fn tick(&mut self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-        self.sync();
-        self.sim.step();
+        self.advance(ctx)?;
         if self.clock.is_some() {
             self.elapse(ctx, TICK_DT)?;
         }
         Ok(())
     }
 
-    /// One frame with no window: the world runs at the panel's speed, as
-    /// [`crate::gpu::State::update`] runs it, and the clock moves on a frame.
-    fn headless_frame(&mut self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    /// Move the world on a tick, the plugins' events with it. An event that
+    /// fails is the script's to hear about, as a tool that fails is.
+    fn advance(&mut self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         self.sync();
+        self.plugins
+            .step_in(ctx, self.sim)
+            .map_err(|err| fail(ctx, err))
+    }
+
+    /// One frame with no window: the world runs at the panel's speed, as
+    /// the app runs it off [`crate::gpu::State::ticks_due`], and the clock
+    /// moves on a frame.
+    fn headless_frame(&mut self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         let rate = self.controls.rate();
         let clock = self.clock.as_mut().expect("a frame is stepped headless");
         clock.accumulator += rate * TICK_DT;
         // A whisker under, so a quarter speed ticks on the fourth frame and
         // not the fifth because of a rounding.
+        let mut due = 0;
         while clock.accumulator >= TICK_DT - 1e-9 {
             clock.accumulator -= TICK_DT;
-            self.sim.step();
+            due += 1;
+        }
+        self.sync();
+        for _ in 0..due {
+            self.advance(ctx)?;
         }
         self.elapse(ctx, TICK_DT)
     }
@@ -723,10 +736,10 @@ impl Host<'_> {
     }
 
     /// Do what the plugins' brushes and tools have queued.
-    fn apply_commands(&mut self) {
-        for command in self.plugins.take_commands() {
-            command.apply(self.sim);
-        }
+    fn apply_commands(&mut self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+        self.plugins
+            .apply_commands_in(ctx, self.sim)
+            .map_err(|err| fail(ctx, err))
     }
 
     /// `sim.stroke`: drive a brush or a tool along a path, a frame per point,
@@ -792,10 +805,16 @@ impl Host<'_> {
                         radius,
                         material,
                     };
+                    // A world the script has just cleared or built is news
+                    // to the events before the tool is used on it, as it is
+                    // in the app.
+                    self.plugins
+                        .notice_in(ctx, self.sim)
+                        .map_err(|err| fail(ctx, err))?;
                     self.plugins
                         .run_in(ctx, kind, index, stroke)
                         .map_err(|err| fail(ctx, err))?;
-                    self.apply_commands();
+                    self.apply_commands(ctx)?;
                 }
             }
             last = Some((x, y));
@@ -1406,5 +1425,222 @@ mod tests {
         drop(script);
         let err = headless.plugins.load("late.js", "sim.step()").unwrap_err();
         assert!(err.contains("control script"), "{err}");
+    }
+
+    #[test]
+    fn an_event_runs_with_every_tick_and_a_failing_one_is_switched_off() {
+        run(r#"
+            const seen = [];
+            sandy.event({ name: "Counter", onTick: (e) => {
+                seen.push(e.tick);
+                sandy.paint(10 * seen.length, 5, 0, "Stone");
+            } });
+            sim.step(3);
+            assert(seen.length === 3, "once a tick: " + seen);
+            assert(seen[1] === seen[0] + 1 && seen[2] === seen[0] + 2, "and told which: " + seen);
+            assert(sim.count("Stone") === 3, "what it asked for was done each time");
+
+            // A frame runs ticks, so it runs events, and a paused one does not.
+            await sim.frame(2);
+            assert(seen.length === 5);
+            sim.pause();
+            await sim.frame(3);
+            assert(seen.length === 5, "nothing ticks while the world is paused");
+            sim.resume();
+
+            // One that throws is reported to whoever stepped the world, by
+            // name, and the world moves on that tick all the same.
+            sandy.event({ name: "Bad", onTick: () => { throw new Error("broken on purpose"); } });
+            const before = sim.ticks();
+            let caught;
+            try { sim.step(); } catch (err) { caught = err; }
+            assert(caught && caught.message.includes("the Bad event failed"), caught);
+            assert(caught.message.includes("broken on purpose"), caught);
+            assert(sim.ticks() === before + 1, "the world still ticked");
+            assert(seen.length === 6, "and so did the other event");
+
+            // After that it is left out, so the mistake is reported once.
+            sim.step(5);
+            assert(seen.length === 11);
+
+            // Registering it again gives it another go, and replaces it
+            // rather than adding a second.
+            let runs = 0;
+            sandy.event({ name: "bad", onTick: () => { runs += 1; } });
+            sim.step(2);
+            assert(runs === 2);
+        "#)
+        .unwrap();
+    }
+
+    #[test]
+    fn events_are_told_when_the_world_is_cleared_or_replaced() {
+        run(r#"
+            let clears = 0;
+            sandy.event({ name: "Watcher", onTick: () => {}, onClear: () => { clears += 1; } });
+            sim.step();
+            clears = 0;
+            sim.step(3);
+            assert(clears === 0, "an ordinary tick is not a new world");
+
+            sim.clear();
+            assert(clears === 0, "it hears with the next tick, not before");
+            sim.step();
+            assert(clears === 1);
+
+            // However many times the world changed in between, that is one
+            // new world to start over in.
+            sim.generate("Plains", 3);
+            sim.clear();
+            sim.step(2);
+            assert(clears === 2);
+
+            // A tool used on a fresh world is used after the events have
+            // heard, so what it sets going is not thrown out with the old.
+            sim.clear();
+            sim.stroke({ tool: "Torch", path: [[5, 5]] });
+            assert(clears === 3);
+            sim.step();
+            assert(clears === 3);
+        "#)
+        .unwrap();
+    }
+
+    #[test]
+    fn a_script_can_ask_where_the_ground_is() {
+        run(r#"
+            const H = sim.height;
+            sim.fill(0, H - 100, sim.width - 1, H - 1, "Stone");
+            sim.fill(200, H - 300, 260, H - 101, "Wood");
+            sim.fill(400, H - 150, 460, H - 101, "Soil");
+            let ground;
+            sandy.tool({ name: "Probe", onDrag: () => {
+                sandy.ground({ through: ["Wood"] }, (found) => {
+                    ground = found;
+                    // Whatever the answer leads to is done in the same go.
+                    sandy.paint(50, 50, 0, "Lava");
+                });
+            } });
+            sim.stroke({ tool: "Probe", path: [[1, 1]] });
+            assert(ground.length === sim.width, "a row for every column");
+            assert(ground[10] === H - 100, "the top of the stone: " + ground[10]);
+            assert(ground[230] === H - 100, "the wood is looked through: " + ground[230]);
+            assert(ground[430] === H - 150, "the soil is ground: " + ground[430]);
+            assert(sim.get(50, 50) === sandy.find("Lava"));
+        "#)
+        .unwrap();
+    }
+
+    #[test]
+    fn a_meteor_flies_in_and_goes_off_where_it_was_aimed() {
+        run(r#"
+            const H = sim.height;
+            sim.fill(0, H - 300, sim.width - 1, H - 1, "Stone");
+            const stone = sim.count("Stone");
+            // Two frames of a held button are still one meteor.
+            sim.stroke({ tool: "Meteor", path: [[1500, H - 301], [1500, H - 301]] });
+            assert(sim.count("Meteor") > 0, "it is launched at the click");
+
+            sim.step(30);
+            let world = sim.snapshot();
+            assert(world.count("Meteor") > 0, "still in the air");
+            assert(world.count("Fire") > 0, "trailing fire");
+            assert(world.count("Lava") === 0 && world.count("Stone") === stone, "and nothing hit yet");
+            const [mx, my] = world.center("Meteor");
+            assert(mx < 1400 && my < H - 400, `on its way in from the side: ${mx} ${my}`);
+
+            sim.step(90);
+            world = sim.snapshot();
+            assert(world.count("Meteor") === 0, "it is gone once it lands");
+            const lava = world.count("Lava");
+            assert(lava > 1000 && lava < 2500, "one molten crater: " + lava);
+            const [cx, cy] = world.center("Lava");
+            assert(Math.abs(cx - 1500) < 40 && Math.abs(cy - (H - 300)) < 40, `where it was aimed: ${cx} ${cy}`);
+            assert(world.count("Stone") < stone - 500, "dug out of the ground");
+
+            // Nothing more comes of it: the flight is over.
+            sim.step(200);
+            assert(sim.count("Meteor") === 0);
+        "#)
+        .unwrap();
+    }
+
+    #[test]
+    fn a_gamma_ray_takes_out_its_column_down_to_the_floor() {
+        run(r#"
+            const H = sim.height;
+            sim.fill(0, 600, sim.width - 1, H - 1, "Stone");
+            const stone = sim.count("Stone");
+            sim.stroke({ tool: "Gamma Ray", path: [[1000, 900]] });
+            sim.step(3);
+            let world = sim.snapshot();
+            assert(world.count("Fire") > 0, "the front glows");
+            assert(world.count("Stone") === stone, "and has not reached the ground yet");
+
+            sim.step(60);
+            world = sim.snapshot();
+            // The beam is 85 cells wide on this grid, and the stone was 900
+            // deep, all of which is gone.
+            assert(world.count("Stone") === stone - 85 * 900, "a clean shaft: " + (stone - world.count("Stone")));
+            assert(world.get(1000, 1000) !== sandy.find("Stone"));
+            assert(world.get(1000, H - 1) === sandy.find("Lava"), "with a molten scar on the floor");
+            assert(world.get(900, 1000) === sandy.find("Stone"), "and the rest left standing");
+            const lava = world.count("Lava");
+
+            // One click is one beam.
+            sim.step(60);
+            assert(sim.count("Stone") === stone - 85 * 900 && sim.count("Lava") === lava);
+
+            // A beam on its way down goes with the world it was in.
+            sim.stroke({ tool: "Gamma Ray", path: [[2000, 0]] });
+            sim.step(2);
+            sim.clear();
+            sim.step(30);
+            assert(sim.count("Fire") === 0 && sim.count("Lava") === 0, "nothing comes down on the new world");
+        "#)
+        .unwrap();
+    }
+
+    #[test]
+    fn a_tsunami_floods_the_land_tears_out_trees_and_turns_back_at_a_wall() {
+        run(r#"
+            const H = sim.height;
+            const W = sim.width;
+            // Flat ground, a wall far too tall to get over, and a tree
+            // between the wall and the edge the wave comes in from.
+            sim.fill(0, H - 200, W - 1, H - 1, "Stone");
+            sim.fill(1000, H - 1000, 1040, H - 201, "Stone");
+            sim.fill(2000, H - 320, 2004, H - 201, "Wood");
+            sim.fill(1980, H - 360, 2024, H - 321, "Leaves");
+            const stone = sim.count("Stone");
+
+            // A click on the left, three hundred cells over the ground,
+            // brings a wave that deep in from the right.
+            sim.stroke({ tool: "Tsunami", path: [[100, H - 500]] });
+            sim.step(40);
+            let world = sim.snapshot();
+            assert(world.count("Surge") > 5000, "a wave is on its way: " + world.count("Surge"));
+            const [x0] = world.bounds("Surge");
+            assert(x0 > 1500, "from the right: " + x0);
+            assert(world.highest("Surge") > H - 520, "no deeper than was asked for");
+
+            // Long enough for it to run its course.
+            sim.step(500);
+            world = sim.snapshot();
+            assert(world.count("Surge") === 0, "the wave is over, and what is left of it is sea");
+            const sea = world.count("Salt Water");
+            assert(sea > 20000, "it left a flood: " + sea);
+            assert(world.count("Wood") === 0 && world.count("Leaves") === 0, "and took the tree");
+            assert(world.count("Stone") === stone, "but none of the ground");
+            const [left] = world.bounds("Salt Water");
+            assert(left > 1040, "and the far side of the wall is dry: " + left);
+            // The flood is the wake, not the whole depth of the wave.
+            assert(world.highest("Salt Water") > H - 420, "shallower than the wave was: " + world.highest("Salt Water"));
+
+            // And that is the end of it.
+            sim.step(100);
+            assert(sim.count("Surge") === 0 && sim.count("Salt Water") === sea);
+        "#)
+        .unwrap();
     }
 }

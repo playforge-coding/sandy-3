@@ -204,8 +204,47 @@ brush, the plain one included, and every other tool is a plugin (see
 | **Fan** | blow a steady updraft where the cursor is held |
 | **Torch** | heat whatever the cursor is held over, air included, sixty degrees a frame |
 | **Frost** | the same, the other way: cool it sixty degrees a frame, which freezes water, sets lava to stone and puts a fire out |
+| **Meteor** | click, and a ball of molten rock comes in from the top of the world and goes off where it lands |
+| **Tsunami** | click, and a wave of sea rolls in from the far side of the world towards the spot |
+| **Gamma Ray** | click, and a beam from the sky takes out everything in that column, down to the floor |
 
 Painting **Eraser** is painting air, with whichever brush is picked.
+
+### Disasters
+
+The last three tools are set off with one click and then run by themselves.
+They are the ones Sandy 2 had, and have the keys they had there: **M**,
+**T** and **Y**. Pausing the world holds them where they are, and clearing
+it or building a new one calls off whatever is on its way.
+
+A **meteor** is launched from the top row, off to whichever side has room,
+and flies an arc that ends on the click, trailing fire. It goes off against
+the first thing in its way, whether that is the ground, a tree or a grain of
+sand in the air: a heart of lava that takes the place of whatever was there,
+a ball of fire round it, and a blast of wind that throws the fire outwards.
+What is left is a molten crater and whatever the fire caught.
+
+A **tsunami** breaks from the edge of the world opposite the click and
+rolls towards it, building and quickening as it comes. How high above the
+ground the click is sets how deep the wave is, so a click on the ground
+sends a swell and one up in the sky a wall. It floods what is below its
+waterline, tears out the trees in its way, and climbs over a rise it is
+deep enough to cover. Land that stands higher than that turns it back,
+shallower for the blow, and so does the edge of the world, so the far side
+of a hill it could not cross stays dry. The wave is a crest with a long
+back, and the water above its wake goes out again behind it, so what it
+leaves is a flood about a third as deep as the wave was, in salt water.
+There is one wave at a time; another click starts a new one.
+
+A **gamma ray** comes straight down on the column that was clicked and
+leaves a shaft of empty air as wide as itself from the sky to the floor,
+through stone as easily as through sand. The front of it is fire, which
+lights whatever will burn in the walls, and it leaves a scar of lava on the
+floor of the world. After that the walls do what they will: sand pours in
+and a lake it went through drains away.
+
+All three are sized to the world, so they are the same fraction of a
+phone's small grid as of the desktop's.
 
 The wind is a fluid, much as it is in sandspiel. A gust blows on after the
 sweep that made it, curls into eddies, goes up and over a heap and round a wall,
@@ -258,6 +297,7 @@ world appears.
 | **1**–**9** | a material, in picker order: Sand, Stone, Water, Lava, Soil, then the plugin ones |
 | **0** / **Backspace** | eraser |
 | **W** | wind tool |
+| **M** / **T** / **Y** | meteor, tsunami and gamma ray tools: click to set one off |
 | **[** / **]** | shrink / grow the brush |
 | **Space** | pause / resume |
 | **.** | step one tick |
@@ -386,7 +426,7 @@ signing identity to go anywhere, so it is not released here.
 A plugin is one JavaScript file. Drop it on the window and it loads on the
 spot. Leave it in a `plugins` folder in the directory the game is run from
 (on a phone, the app's own folder; see [On a phone](#on-a-phone)) and it
-loads at startup. Twenty-two are built into the binary and always there,
+loads at startup. Twenty-five are built into the binary and always there,
 from [`src/plugins/`](src/plugins/): `hydrochloric.js` and `sulfuric.js`
 add the two acids, `fire.js` and `steam.js` add fire and steam, `wood.js` adds
 wood and leaves and the rules that make them burn, `smoke.js` adds what they
@@ -400,8 +440,9 @@ burns, `sulfur.js` adds sulfur, its gas and the acid that makes, `glass.js`
 adds glass and the glass melt, `disk.js` is
 the plain brush,
 `spray.js` a brush that sprinkles grains, `fan.js` a tool that blows an
-updraft, `torch.js` a tool that heats and one that cools, `worlds.js` the four landscapes and
-`caverns.js` the fifth. They are ordinary scripts that go through the same
+updraft, `torch.js` a tool that heats and one that cools, `meteor.js`,
+`tsunami.js` and `gammaray.js` the three disasters, `worlds.js` the four
+landscapes and `caverns.js` the fifth. They are ordinary scripts that go through the same
 loader as a dropped file, so they double as worked examples.
 
 A script has a `sandy` object in scope and registers things through it:
@@ -451,11 +492,20 @@ sandy.brush({
     },
 });
 
-// A tool: does something else with the cursor.
+// A tool: does something else with the cursor. The N key picks it.
 sandy.tool({
     name: "Fan",
+    key: "N",
     onDrag: (t) => {
         sandy.wind(t.x, t.y, 30, 0, -4);
+    },
+});
+
+// An event: runs by itself, once a tick. This one is a dripping tap.
+sandy.event({
+    name: "Drip",
+    onTick: (e) => {
+        if (e.tick % 60 === 0) sandy.paint(100, 0, 1, "Water");
     },
 });
 
@@ -522,6 +572,54 @@ and cools it if the number is negative.
 `sandy.find(name)` gives a material's id or undefined, and `sandy.width` and
 `sandy.height` are the grid. Whatever a script asks for is queued and applied
 after it returns; a script is never handed the simulation.
+
+A tool can ask for a `key`, one letter, which then picks it from the
+keyboard and is listed in the panel's help. The letters the game uses
+itself (C, F, G, H, R, S, V, W, X and Z) are refused, and so is one another
+tool already has.
+
+An event is a function, `onTick`, that runs before every tick of the world,
+whether or not the mouse is doing anything. It is how something a click set
+off goes on happening: the tool notes what was asked for in a variable of
+the script, and the event carries it on a tick at a time. `e.tick` counts
+the ticks. Ticks are what the panel's speed and pause govern, so an event
+runs faster, slower or not at all along with the world. `onClear`, if it is
+there, is called when the world has been cleared or replaced, so the event
+can drop whatever it had under way. An event that throws says so at the
+foot of the panel, once, and is left out until it is registered again.
+
+An event cannot see the world, and there are three more things a script
+can ask for that are made for working blind:
+
+- `sandy.fill(x0, y0, x1, y1, material)` fills a rectangle, both corners
+  included. A list of materials after that, `["Empty", "Leaves"]`, fills
+  only the cells that hold one of them and leaves the rest alone. An
+  object there can say the same as `over` and also cut the rectangle along
+  a slanting line: `{ over: [...], below: [[x, y], [x, y]] }` fills only the
+  part on or under the line through those two places, and `above` only the
+  part on or over it.
+- `sandy.ground({ through: [...] }, (ground) => { ... })` asks where the
+  ground is. The function is handed an array with one number for every
+  column: the row of the top of whatever is piled on the floor there, or
+  the world's height if nothing is. Rock, a dune and a sea all count; air
+  and gases do not, and neither do the materials listed as `through`,
+  which is how the tsunami looks past the trees to the hill they stand
+  on. A cave ends the pile, so over one the ground is the cave's floor.
+  This is the
+  one thing that is read back from the GPU for a script, so it is for the
+  moment something starts and not for every tick. The answer comes as
+  soon as the script that asked has returned.
+- `sandy.shoot({ from: [x, y], to: [x, y], head, ... })` flies a projectile
+  one leg of its flight. The projectile is a blob of the material `head`,
+  `radius` cells about `from`, which the script paints once to launch it.
+  Each call moves the blob along the line to `to`, leaving `trail` behind
+  it, and stops it at the first thing in the way that is not air or a gas.
+  Where it stops, everything within `coreRadius` cells becomes `core`, the
+  air out to `blast` cells becomes `shell`, and the air is thrown outwards
+  at `push` cells a tick. If there is no blob at `from`, because it has
+  already hit something, nothing happens, so a script can go on calling it
+  for the whole path it worked out and never needs to know where the flight
+  ended. Only `from`, `to` and `head` have to be given.
 
 A world is a function, `generate`, that runs once when the world is built
 and is handed `w`: the `seed` from the panel, the grid's `width` and
@@ -782,6 +880,9 @@ src/
 │   ├── spray.js      a brush
 │   ├── fan.js        a tool
 │   ├── torch.js      a tool that heats, and one that cools
+│   ├── meteor.js     a tool that launches a meteor, and the event that flies it
+│   ├── tsunami.js    a tool that starts a wave, and the event that rolls it
+│   ├── gammaray.js   a tool that calls down a beam, and the event that drives it
 │   ├── worlds.js     four landscapes from one generator
 │   └── caverns.js    a world from a sheet of noise
 ├── scripting.rs    The control API: the `sim` object, and the host behind it
@@ -827,7 +928,9 @@ would have let it write whatever it liked in its own `update`.
 ### A tick
 
 One tick is the wind's own passes, then `react` once, then `movement` three
-times.
+times. Before any of that the plugins' events are run, and whatever they
+asked for is done, so a meteor has moved and a wave has been laid down by
+the time the world steps.
 
 **`react`** is where the heat moves and the material rules fire. A cell's
 word holds its material in the low byte, a grain of colour in the next, a
@@ -1051,10 +1154,10 @@ than running flat: a heavy gas.
 
 ## Not here yet
 
-Sandy 2 has a good deal more: oil, clouds, rain, seeds that sprout trees,
-creatures that walk over the grid, meteors and tsunamis. None of that is
-here. This is the elements, the tools, the worlds and the capture, on the
-GPU, and the rest can follow.
+Sandy 2 has a good deal more: clouds, rain, seeds that sprout trees, and
+creatures that walk over the grid. None of that is here. This is the
+elements, the tools, the disasters, the worlds and the capture, on the GPU,
+and the rest can follow.
 
 ## Building
 

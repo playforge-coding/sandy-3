@@ -20,8 +20,8 @@ use cubecl::prelude::{BufferArg, CubeCount, CubeDim};
 use cubecl::server::Handle;
 
 use crate::device::Gpu;
-use crate::kernels::{self, GROUP_SMALL, GROUP_WIDE, MOVE_PASSES, PRESSURE_SWEEPS};
-use crate::materials::{AMBIENT, MaterialId, Registry};
+use crate::kernels::{self, GROUP_SMALL, GROUP_WIDE, MOVE_PASSES, PRESSURE_SWEEPS, SET_WORDS};
+use crate::materials::{AMBIENT, EMPTY, MaterialId, Registry};
 
 /// The simulation resolution a desktop runs at, in cells. The renderer
 /// stretches the grid to fill the window, so these are logical sand grains
@@ -170,6 +170,44 @@ pub struct Fields {
     pub tint: Field,
 }
 
+/// A slanting line to cut a filled rectangle along, for
+/// [`Simulation::fill_over`]: the line through two cells, and which side of
+/// it is filled. Rows count downwards, so below is towards the floor. The
+/// cells on the line itself are filled either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cut {
+    pub from: (i32, i32),
+    pub to: (i32, i32),
+    pub below: bool,
+}
+
+/// One leg of a projectile's flight, and what it does if the leg ends in
+/// something: see [`Simulation::shoot`]. Places are cells and radii are in
+/// cells.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shot {
+    /// Where the projectile is, which is where the last leg left it.
+    pub from: (i32, i32),
+    /// Where this leg takes it, if nothing is in the way.
+    pub to: (i32, i32),
+    /// What it is made of, and how big a blob of that it is.
+    pub head: MaterialId,
+    pub radius: i32,
+    /// What it leaves behind it as it goes. [`EMPTY`] is nothing.
+    pub trail: MaterialId,
+    /// How far the blast reaches when it hits.
+    pub blast: i32,
+    /// What the heart of the blast turns everything into, and how far out
+    /// that goes. Below zero is no heart at all.
+    pub core: MaterialId,
+    pub core_radius: i32,
+    /// What the rest of the blast fills the air with.
+    pub shell: MaterialId,
+    /// The wind the blast throws outwards from its centre, in cells per
+    /// tick.
+    pub push: f32,
+}
+
 /// Enough groups of `side` threads each way to cover `width` by `height`
 /// places, rounding up. The kernels all check their place against the grid,
 /// which is what makes the rounding safe.
@@ -221,10 +259,24 @@ pub struct Simulation {
     /// How much air each wind cell is gaining or losing, measured afresh by
     /// the first sweep of every tick's solve.
     divergence: Field,
+    /// Where the ground starts in each column, as [`kernels::ground`] last
+    /// found it: a word per column, written only when a survey is asked for.
+    ground: Field,
+    /// Where the last projectile flown hit, and whether it did: what
+    /// [`kernels::fly`] leaves for [`kernels::burst`]. It never leaves the
+    /// GPU.
+    impact: Field,
+    /// The sets of materials that have been asked about so far, each with
+    /// the buffer a kernel reads it from; see [`Simulation::set`].
+    sets: Vec<([u32; SET_WORDS], Field)>,
 
     /// Ticks elapsed. Feeds the kernels' randomness and the prevailing breeze,
     /// so it has to change every tick but never has to mean anything else.
     frame: u32,
+    /// How many times the world has been emptied or replaced. Whatever was
+    /// going on in the old world has no business carrying on in the new
+    /// one, and this is how it finds out; see [`Simulation::epoch`].
+    epoch: u32,
     /// Host-side randomness, used only to give each brush stroke a fresh grain.
     seed: u32,
     /// The world's ambient temperature, in the kelvin a cell holds: what the
@@ -252,7 +304,7 @@ impl Simulation {
         // of CubeCL's pools. They live as long as the world does and go back
         // to the driver when it is dropped, and it is what lets the renderer
         // bind one whole.
-        let sim = client.memory_dedicated_allocation((), |_| Simulation {
+        let mut sim = client.memory_dedicated_allocation((), |_| Simulation {
             width,
             height,
             wind_width,
@@ -267,7 +319,11 @@ impl Simulation {
             tint_scratch: Field::empty(&client, wind_count * 4),
             pressure: Field::empty(&client, wind_count),
             divergence: Field::empty(&client, wind_count),
+            ground: Field::empty(&client, width as usize),
+            impact: Field::holding(&client, vec![0; 3]),
+            sets: Vec::new(),
             frame: 0,
+            epoch: 0,
             seed: 0x9e37_79b9,
             ambient: kernels::kelvin(AMBIENT),
             thermal: thermal_table(registry),
@@ -294,10 +350,11 @@ impl Simulation {
     /// None of it changes anything. A tick over a calm world of air is a
     /// tick in which nothing happens, and the tools are aimed off the edge
     /// of the world.
-    fn warm_up(&self) {
+    fn warm_up(&mut self) {
         self.launch_tick(0, 0.0);
         let small = CubeDim::new_2d(GROUP_SMALL, GROUP_SMALL);
         let (off, one) = (-8, CubeCount::Static(1, 1, 1));
+        let nothing = self.set(&[]);
         // SAFETY: as for `launch_tick`. Every place these are launched over
         // is off the grid, so nothing is read or written.
         unsafe {
@@ -330,6 +387,24 @@ impl Simulation {
                 0,
                 0,
             );
+            kernels::fill_over::launch_unchecked(
+                &self.client,
+                one.clone(),
+                small,
+                self.cells.arg(),
+                nothing.arg(),
+                self.width,
+                0,
+                0,
+                1,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
             kernels::heat::launch_unchecked(
                 &self.client,
                 one.clone(),
@@ -341,6 +416,44 @@ impl Simulation {
                 off,
                 0,
                 0,
+            );
+            // A projectile that is not there does not fly, and with nothing
+            // hit there is nothing to burst.
+            kernels::fly::launch_unchecked(
+                &self.client,
+                one.clone(),
+                CubeDim::new_2d(1, 1),
+                self.cells.arg(),
+                self.props.arg(),
+                self.impact.arg(),
+                self.width,
+                self.height,
+                0,
+                off,
+                off,
+                off,
+                off,
+                0,
+                0,
+                0,
+                0,
+            );
+            kernels::burst::launch_unchecked(
+                &self.client,
+                one.clone(),
+                small,
+                self.cells.arg(),
+                self.wind.arg(),
+                self.props.arg(),
+                self.impact.arg(),
+                self.width,
+                self.height,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0.0,
             );
             kernels::gust::launch_unchecked(
                 &self.client,
@@ -356,6 +469,8 @@ impl Simulation {
                 0.0,
             );
         }
+        // The survey only writes its own buffer, so it is run for real.
+        self.survey(&nothing);
         let touched = [
             &self.cells,
             &self.scratch,
@@ -365,6 +480,8 @@ impl Simulation {
             &self.tint_scratch,
             &self.pressure,
             &self.divergence,
+            &self.ground,
+            &self.impact,
         ];
         if let Err(err) = cubecl::future::block_on(
             self.client
@@ -449,6 +566,14 @@ impl Simulation {
         self.frame
     }
 
+    /// How many times the world has been emptied or replaced, by
+    /// [`Simulation::clear`] or [`Simulation::load`]. Anything that goes on
+    /// over many ticks, a wave half way across the world say, keeps the
+    /// number it started under and gives up when it changes.
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
     /// The size of the world.
     pub fn grid(&self) -> Grid {
         Grid {
@@ -506,6 +631,121 @@ impl Simulation {
                 x1,
                 y1,
                 material as u32,
+            );
+        }
+    }
+
+    /// [`Simulation::fill`], but only over cells holding one of the materials
+    /// in `over`; anything else in the rectangle is left as it is. With a
+    /// `cut`, only the part of the rectangle on one side of a slanting line
+    /// is filled, which makes a rectangle into a slope. The rectangle is
+    /// given as two opposite corners, each an `(x, y)`.
+    pub fn fill_over(
+        &mut self,
+        from: (i32, i32),
+        to: (i32, i32),
+        material: MaterialId,
+        over: &[MaterialId],
+        cut: Option<Cut>,
+    ) {
+        let ((x0, y0), (x1, y1)) = (from, to);
+        let (x0, x1) = (x0.min(x1).max(0), x0.max(x1).min(self.width as i32 - 1));
+        let (y0, y1) = (y0.min(y1).max(0), y0.max(y1).min(self.height as i32 - 1));
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        // The kernel wants the line as the rows where it crosses the two
+        // sides of the clipped rectangle. A line that never crosses them,
+        // because it is upright, cuts nothing off.
+        let (cut0, cut1, side) = match cut {
+            Some(cut) if cut.from.0 != cut.to.0 => {
+                let far = 8 * self.height as i32;
+                let row = |x: i32| {
+                    let along = f64::from(x - cut.from.0) / f64::from(cut.to.0 - cut.from.0);
+                    let y = f64::from(cut.from.1) + f64::from(cut.to.1 - cut.from.1) * along;
+                    (y.round() as i32).clamp(-far, far)
+                };
+                (row(x0), row(x1), if cut.below { 1 } else { -1 })
+            }
+            _ => (0, 0, 0),
+        };
+        let (x0, y0, x1, y1) = (x0 as u32, y0 as u32, x1 as u32, y1 as u32);
+        let seed = self.next_seed();
+        let kelvin = self.painted_kelvin(material);
+        let over = self.set(over);
+        // SAFETY: as for `fill`, and `over` holds a bit for every id a cell
+        // could hold.
+        unsafe {
+            kernels::fill_over::launch_unchecked(
+                &self.client,
+                groups(x1 - x0 + 1, y1 - y0 + 1, GROUP_WIDE),
+                CubeDim::new_2d(GROUP_WIDE, GROUP_WIDE),
+                self.cells.arg(),
+                over.arg(),
+                self.width,
+                seed,
+                kelvin,
+                x0,
+                y0,
+                x1,
+                y1,
+                material as u32,
+                cut0,
+                cut1,
+                side,
+            );
+        }
+    }
+
+    /// A set of materials as a kernel reads one: a buffer with a bit for
+    /// every id. There are only ever a handful of different sets, the same
+    /// few asked for tick after tick, so each is made once and kept.
+    fn set(&mut self, materials: &[MaterialId]) -> Field {
+        let mut bits = [0u32; SET_WORDS];
+        for &material in materials {
+            bits[material as usize / 32] |= 1 << (material % 32);
+        }
+        if let Some((_, field)) = self.sets.iter().find(|(known, _)| *known == bits) {
+            return field.clone();
+        }
+        let client = &self.client;
+        let field =
+            client.memory_dedicated_allocation((), |_| Field::holding(client, bits.to_vec()));
+        self.sets.push((bits, field.clone()));
+        field
+    }
+
+    /// Where the ground starts in every column, read back: for each one from
+    /// the left, the row of the top of whatever is piled on the floor there,
+    /// rock, sand and water alike, or the world's height if nothing is. The
+    /// materials in `through` are not counted as ground; see
+    /// [`kernels::ground`].
+    ///
+    /// The columns are climbed on the GPU and only the answer comes back, a
+    /// number a column, but it still waits for the GPU to catch up. So this
+    /// is for the moment something is set going, a click, and not for every
+    /// tick of it.
+    pub fn read_ground(&mut self, through: &[MaterialId]) -> Result<Vec<u32>, String> {
+        let through = self.set(through);
+        self.survey(&through);
+        self.read(self.ground.handle.clone())
+    }
+
+    /// Launch the survey, leaving the answer in `ground`.
+    fn survey(&self, through: &Field) {
+        // SAFETY: `ground` checks its column against the width, climbs no
+        // higher than the top row, and `ground` holds a word per column.
+        unsafe {
+            kernels::ground::launch_unchecked(
+                &self.client,
+                CubeCount::Static(self.width.div_ceil(GROUP_WIDE), 1, 1),
+                CubeDim::new_1d(GROUP_WIDE),
+                self.cells.arg(),
+                self.props.arg(),
+                through.arg(),
+                self.ground.arg(),
+                self.width,
+                self.height,
             );
         }
     }
@@ -775,6 +1015,70 @@ impl Simulation {
         }
     }
 
+    /// A cell word for `material` with no grain in it yet: the id, and above
+    /// it the temperature a cell of it is painted at.
+    fn bare_word(&self, material: MaterialId) -> u32 {
+        material as u32 | (self.painted_kelvin(material) << kernels::TEMP_SHIFT)
+    }
+
+    /// Fly a projectile along one leg of its flight, and set it off if the
+    /// leg ends in something.
+    ///
+    /// The projectile is the blob of `shot.head` around `shot.from`, which
+    /// the caller painted to launch it and the last leg left where it is. If
+    /// there is no such blob, because it has already hit something, nothing
+    /// happens: whoever is flying it can go on calling this for every tick
+    /// of the path it worked out and never has to be told how it ended,
+    /// which matters because finding out would mean reading the world back.
+    /// See [`kernels::fly`] and [`kernels::burst`].
+    pub fn shoot(&mut self, shot: &Shot) {
+        let radius = shot.radius.max(0);
+        let blast = shot.blast.max(0);
+        let seed = self.next_seed();
+        // SAFETY: `fly` and `burst` check every place they touch against the
+        // grid, `impact` holds the three words they pass between them, and
+        // the wind grid is half the world each way, rounded up, which is
+        // how `burst` finds a block's wind cell.
+        unsafe {
+            kernels::fly::launch_unchecked(
+                &self.client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_2d(1, 1),
+                self.cells.arg(),
+                self.props.arg(),
+                self.impact.arg(),
+                self.width,
+                self.height,
+                seed,
+                shot.from.0,
+                shot.from.1,
+                shot.to.0,
+                shot.to.1,
+                radius,
+                self.bare_word(shot.head),
+                self.bare_word(shot.trail),
+                self.bare_word(EMPTY),
+            );
+            kernels::burst::launch_unchecked(
+                &self.client,
+                Self::brush_groups(blast),
+                CubeDim::new_2d(GROUP_SMALL, GROUP_SMALL),
+                self.cells.arg(),
+                self.wind.arg(),
+                self.props.arg(),
+                self.impact.arg(),
+                self.width,
+                self.height,
+                seed,
+                blast,
+                shot.core_radius.min(blast),
+                self.bare_word(shot.core),
+                self.bare_word(shot.shell),
+                shot.push,
+            );
+        }
+    }
+
     /// Blow a gust into a filled circle of the wind field: one sweep of the wind
     /// tool. The circle is in cells of the world, like the brush; `dvx`/`dvy`
     /// are the velocity to add at the centre, in cells per tick, the same
@@ -838,6 +1142,7 @@ impl Simulation {
         self.still();
         self.client
             .write(&self.cells.handle, Bytes::from_elems(words));
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     /// Empty the world and still the weather. The air is left at the ambient
@@ -845,6 +1150,7 @@ impl Simulation {
     pub fn clear(&mut self) {
         self.still();
         self.fill_air();
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     /// Still the weather: no wind, no tint, and no pressure, or the next
@@ -3176,5 +3482,264 @@ mod tests {
 
         sim.clear();
         assert_eq!(snapshot(&sim).count(EMPTY), (GRID_W * GRID_H) as usize);
+    }
+
+    #[test]
+    fn a_fill_over_some_materials_leaves_the_rest_alone() {
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
+        // Three stripes side by side, with air above them.
+        sim.fill(100, 50, 109, 59, STONE);
+        sim.fill(110, 50, 119, 59, SAND);
+        sim.fill(120, 50, 129, 59, SOIL);
+        sim.fill_over((100, 40), (129, 59), WATER, &[EMPTY, SAND], None);
+        let world = snapshot(&sim);
+        assert_eq!(world.count(STONE), 100, "the stone was not to be touched");
+        assert_eq!(world.count(SOIL), 100, "nor the soil");
+        assert_eq!(world.count(SAND), 0, "the sand was to go");
+        assert_eq!(world.count(WATER), 30 * 10 + 100, "the air and the sand");
+        assert_eq!(world.at(115, 55), WATER);
+        assert_eq!(world.at(99, 45), EMPTY, "nothing outside the rectangle");
+
+        // An empty list fills nothing, and a rectangle off the world is fine.
+        sim.fill_over((0, 0), (50, 30), LAVA, &[], None);
+        sim.fill_over((-20, -20), (-10, -10), LAVA, &[EMPTY], None);
+        assert_eq!(snapshot(&sim).count(LAVA), 0);
+    }
+
+    #[test]
+    fn a_fill_can_be_cut_along_a_slanting_line() {
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
+        // A square of eleven cells a side, cut corner to corner: the line
+        // runs from its top left down to its bottom right.
+        let corner_to_corner = |below| Cut {
+            from: (200, 100),
+            to: (210, 110),
+            below,
+        };
+        let (top_left, bottom_right) = ((200, 100), (210, 110));
+        let below = Some(corner_to_corner(true));
+        sim.fill_over(top_left, bottom_right, SAND, &[EMPTY], below);
+        let world = snapshot(&sim);
+        // The diagonal and everything under it: 11 + 10 + ... + 1.
+        assert_eq!(world.count(SAND), 66);
+        assert_eq!(world.at(200, 100), SAND, "the line itself is filled");
+        assert_eq!(world.at(210, 110), SAND);
+        assert_eq!(world.at(200, 110), SAND, "and the corner below it");
+        assert_eq!(world.at(210, 100), EMPTY, "but not the one above");
+        assert_eq!(world.at(205, 104), EMPTY, "nor the cell just over the line");
+
+        // The other side of the same line takes the rest, and the diagonal
+        // again, which is sand by now and so is left alone.
+        let above = Some(corner_to_corner(false));
+        sim.fill_over(top_left, bottom_right, WATER, &[EMPTY], above);
+        let world = snapshot(&sim);
+        assert_eq!(world.count(WATER), 55);
+        assert_eq!(world.at(210, 100), WATER);
+
+        // The line is the same line wherever the rectangle is clipped: a
+        // slope that runs off the left edge of the world carries on from
+        // where it would have been. This one falls a row a column from row
+        // 300 at column -5, so it is at row 305 on the edge.
+        let off_the_edge = Cut {
+            from: (-5, 300),
+            to: (5, 310),
+            below: true,
+        };
+        sim.fill_over((-5, 300), (5, 310), STONE, &[EMPTY], Some(off_the_edge));
+        let world = snapshot(&sim);
+        assert_eq!(world.at(0, 304), EMPTY);
+        assert_eq!(world.at(0, 305), STONE);
+        assert_eq!(world.at(5, 309), EMPTY);
+        assert_eq!(world.at(5, 310), STONE);
+        // Rows 305 to 310 in the first column, one fewer in each after.
+        assert_eq!(world.count(STONE), 6 + 5 + 4 + 3 + 2 + 1);
+
+        // An upright line cuts nothing off.
+        let upright = Cut {
+            from: (400, 0),
+            to: (400, 50),
+            below: true,
+        };
+        sim.fill_over((400, 100), (409, 109), LAVA, &[EMPTY], Some(upright));
+        assert_eq!(snapshot(&sim).count(LAVA), 100);
+    }
+
+    #[test]
+    fn the_survey_finds_the_ground_under_trees_and_stops_at_a_cave() {
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
+        let bottom = GRID_H as i32 - 1;
+        // Flat ground a hundred deep from column 500 on, with a hill on it,
+        // a post of soil standing in for a tree, a heap of sand, a slab
+        // hanging in the air, and a cave under the surface.
+        sim.fill(500, bottom - 99, GRID_W as i32 - 1, bottom, STONE);
+        sim.fill(600, bottom - 199, 650, bottom - 100, STONE);
+        sim.fill(700, bottom - 299, 702, bottom - 100, SOIL);
+        sim.fill(800, bottom - 149, 820, bottom - 100, SAND);
+        sim.fill(900, bottom - 400, 920, bottom - 390, STONE);
+        sim.fill(1000, bottom - 60, 1010, bottom - 40, EMPTY);
+
+        let ground = sim.read_ground(&[SOIL]).unwrap();
+        assert_eq!(ground.len(), GRID_W as usize);
+        let top = GRID_H - 100;
+        assert_eq!(ground[0], GRID_H, "no ground at all where there is none");
+        assert_eq!(ground[550], top, "the flat");
+        assert_eq!(ground[625], top - 100, "the hill");
+        assert_eq!(ground[701], top, "the post is looked through");
+        assert_eq!(ground[810], top - 50, "a heap of sand is ground too");
+        assert_eq!(ground[910], top, "a slab in the air is not on the floor");
+        assert_eq!(ground[1005], GRID_H - 40, "the ground stops at the cave");
+
+        // Asked without looking through anything, the post is ground too,
+        // and asked to look through sand, the heap is not.
+        let ground = sim.read_ground(&[]).unwrap();
+        assert_eq!(ground[701], top - 200);
+        let ground = sim.read_ground(&[SAND]).unwrap();
+        assert_eq!(ground[810], top);
+    }
+
+    #[test]
+    fn clearing_and_loading_each_start_a_new_epoch() {
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
+        let born = sim.epoch();
+        run(&mut sim, 2);
+        sim.paint_disk(CX, 100, 5, SAND);
+        assert_eq!(sim.epoch(), born, "ticks and paint are the same world");
+        sim.clear();
+        assert_eq!(sim.epoch(), born + 1);
+        sim.load(&vec![EMPTY; Grid::DESKTOP.cells()]);
+        assert_eq!(sim.epoch(), born + 2);
+    }
+
+    /// A shot of soil that leaves lava at its heart and water round it, so
+    /// each part of it can be told from the others and from the stone floor.
+    fn shot(from: (i32, i32), to: (i32, i32)) -> Shot {
+        Shot {
+            from,
+            to,
+            head: SOIL,
+            radius: 2,
+            trail: EMPTY,
+            blast: 12,
+            core: LAVA,
+            core_radius: 4,
+            shell: WATER,
+            push: 4.0,
+        }
+    }
+
+    #[test]
+    fn a_projectile_flies_through_air_and_bursts_on_what_it_hits() {
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
+        sim.fill(0, 300, GRID_W as i32 - 1, 320, STONE);
+        let stone = snapshot(&sim).count(STONE);
+
+        // With no blob there, there is nothing to fly.
+        sim.shoot(&shot((CX, 100), (CX + 20, 130)));
+        let world = snapshot(&sim);
+        assert_eq!(world.count(SOIL), 0);
+        assert_eq!(world.count(LAVA) + world.count(WATER), 0);
+
+        // A blob of thirteen cells, and one leg through open air moves it.
+        sim.paint_disk(CX, 100, 2, SOIL);
+        sim.shoot(&shot((CX, 100), (CX + 20, 130)));
+        let world = snapshot(&sim);
+        assert_eq!(world.count(SOIL), 13, "the blob arrived whole");
+        assert_eq!(world.at(CX as u32 + 20, 130), SOIL);
+        assert_eq!(world.at(CX as u32, 100), EMPTY, "and left where it was");
+        assert_eq!(world.count(STONE), stone);
+        assert_eq!(world.count(LAVA) + world.count(WATER), 0, "no blast yet");
+
+        // The next leg runs into the floor, a long way short of its end.
+        sim.shoot(&shot((CX + 20, 130), (CX + 20, 500)));
+        let world = snapshot(&sim);
+        assert_eq!(world.count(SOIL), 0, "the projectile is spent");
+        // It stopped in the last row of air, so the heart of the blast is
+        // centred there and reaches four rows into the stone.
+        let (ix, iy) = (CX as u32 + 20, 299);
+        assert_eq!(world.count(LAVA), 49, "a disk four cells in radius");
+        assert_eq!(world.at(ix, iy), LAVA);
+        assert_eq!(world.at(ix, iy + 4), LAVA, "the heart replaces the floor");
+        assert_eq!(world.at(ix, iy + 5), STONE, "and the shell does not");
+        assert_eq!(world.at(ix + 8, iy - 2), WATER, "the shell fills the air");
+        assert_eq!(world.at(ix, iy - 13), EMPTY, "and stops at its rim");
+        assert!(world.count(STONE) < stone);
+
+        // The air is thrown outwards: right of the blast it blows right,
+        // left of it left, and over it up.
+        let air = wind(&sim);
+        let right = wind_at(&air, ix + 6, iy - 2);
+        let left = wind_at(&air, ix - 6, iy - 2);
+        let over = wind_at(&air, ix, iy - 6);
+        assert!(right[0] > 1.0, "not blown right: {right:?}");
+        assert!(left[0] < -1.0, "not blown left: {left:?}");
+        assert!(over[1] < -1.0, "not blown up: {over:?}");
+
+        // Asking for the rest of the flight does nothing more.
+        let before = world.cells;
+        sim.shoot(&shot((CX + 20, 500), (CX + 20, 900)));
+        sim.shoot(&shot((CX + 20, 130), (CX + 20, 500)));
+        assert!(
+            snapshot(&sim).cells == before,
+            "a spent shot went off again"
+        );
+    }
+
+    #[test]
+    fn a_projectile_passes_through_gas_and_cannot_cut_a_corner() {
+        let gpu = headless();
+        let registry = with_plugins();
+        let fire = registry.find("Fire").unwrap();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
+
+        // A bank of flame is nothing to hit.
+        sim.fill(CX + 5, 90, CX + 10, 110, fire);
+        sim.paint_disk(CX, 100, 2, SOIL);
+        sim.shoot(&shot((CX, 100), (CX + 30, 100)));
+        let world = snapshot(&sim);
+        assert_eq!(world.at(CX as u32 + 30, 100), SOIL, "the flame stopped it");
+        assert_eq!(world.count(LAVA), 0);
+
+        // A wall one cell thick, running down to the left across a path
+        // that runs down to the right. Stepping diagonally, the centre
+        // would go from one side of it to the other without ever standing
+        // in a cell of it: the wall's cells are an odd number of columns
+        // from the path's along every row, so the two never share one.
+        sim.clear();
+        for step in 0..40 {
+            sim.fill(
+                CX + 41 - step,
+                180 + step,
+                CX + 41 - step,
+                180 + step,
+                STONE,
+            );
+        }
+        let world = snapshot(&sim);
+        assert!(
+            (0..=40u32).all(|k| world.at(CX as u32 + k, 180 + k) == EMPTY),
+            "the wall is in the path itself, which is not what this is testing"
+        );
+        sim.paint_disk(CX, 180, 2, SOIL);
+        sim.shoot(&shot((CX, 180), (CX + 40, 220)));
+        let world = snapshot(&sim);
+        assert_eq!(world.count(SOIL), 0, "it went through the wall");
+        assert_eq!(world.count(LAVA), 49, "and did not go off on it");
+    }
+
+    #[test]
+    fn a_projectile_bursts_at_the_edge_of_the_world() {
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
+        let bottom = GRID_H as i32 - 1;
+        sim.paint_disk(CX, bottom - 30, 2, SOIL);
+        sim.shoot(&shot((CX, bottom - 30), (CX, bottom + 30)));
+        let world = snapshot(&sim);
+        assert_eq!(world.count(SOIL), 0);
+        assert_eq!(world.at(CX as u32, bottom as u32), LAVA);
     }
 }

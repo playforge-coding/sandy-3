@@ -38,7 +38,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cubecl::client::Client;
 use winit::window::Window;
@@ -84,10 +84,17 @@ struct Readback {
     mapped: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
+/// How long [`Renderer::frame_now`] waits to hear that a frame it has already
+/// waited on the GPU for is ready to read, and how often it polls the device
+/// while it does. The word normally comes at once; the wait is for when
+/// another thread has it in hand.
+const READBACK_WAIT: Duration = Duration::from_secs(5);
+const READBACK_POLL: Duration = Duration::from_millis(1);
+
 /// How fast the world runs, in ticks per second.
 ///
 /// The simulation is a cellular automaton, so its speed is simply how often it
-/// is stepped. Keeping that separate from the frame rate (see [`State::update`])
+/// is stepped. Keeping that separate from the frame rate (see [`State::ticks_due`])
 /// is what makes the world run at the same pace on a 60 Hz monitor and a 144 Hz
 /// one; a fast display just draws the same grid more than once between ticks.
 pub const TICKS_PER_SECOND: f64 = 60.0;
@@ -222,7 +229,7 @@ pub struct State {
     /// layered over the finished scene.
     egui_renderer: egui_wgpu::Renderer,
 
-    /// When [`State::update`] last ran, and the leftover real time it could not
+    /// When [`State::ticks_due`] last ran, and the leftover real time it could not
     /// spend on a whole tick. Between them they decouple the world's speed from
     /// the frame rate.
     last_update: Instant,
@@ -947,11 +954,23 @@ impl Renderer {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|err| format!("waiting for the GPU: {err}"))?;
-        match mapped.try_recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(format!("could not read the frame back: {err}")),
-            Err(_) => return Err("the GPU never said the frame was ready".to_string()),
-        }
+        // The device is shared with the simulation, and whichever thread
+        // polls it runs the callbacks that have come due, this one's among
+        // them. So the copy being done does not mean the note is in the
+        // channel yet: another thread may be about to drop it there. The
+        // note is waited for, and the device polled again in between in
+        // case the callback is this thread's to run after all.
+        let deadline = Instant::now() + READBACK_WAIT;
+        let result = loop {
+            match mapped.recv_timeout(READBACK_POLL) {
+                Ok(result) => break result,
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {
+                    let _ = self.device.poll(wgpu::PollType::Poll);
+                }
+                Err(_) => return Err("the GPU never said the frame was ready".to_string()),
+            }
+        };
+        result.map_err(|err| format!("could not read the frame back: {err}"))?;
         let frame = {
             let data = buffer
                 .slice(..)
@@ -1121,27 +1140,31 @@ impl State {
         view.cell(pos, self.size(), (self.sim.width, self.sim.height))
     }
 
-    /// Advance the world by however much real time has gone by, scaled by
-    /// `rate`.
+    /// How many ticks the world should advance by this frame, for however
+    /// much real time has gone by, scaled by `rate`. The caller runs them,
+    /// since a tick is the plugins' events as well as the world (see
+    /// [`crate::plugins::Plugins::step`]).
     ///
-    /// This runs once per displayed frame, but the world moves on a fixed step:
-    /// elapsed time is banked and spent a whole [`TICK_DT`] at a time. So at a
-    /// rate of one it always runs [`TICKS_PER_SECOND`] ticks per second of wall
-    /// clock whatever the display is doing, with the catch-up bounded by
-    /// [`MAX_FRAME_TIME`]. A rate of two banks time twice as fast and so runs
-    /// twice as many ticks; a rate of zero banks nothing, which is a pause. The
-    /// clock is read either way, so unpausing does not spend the time spent
-    /// paused as a burst of catch-up.
-    pub fn update(&mut self, rate: f64) {
+    /// This is asked once per displayed frame, but the world moves on a fixed
+    /// step: elapsed time is banked and spent a whole [`TICK_DT`] at a time.
+    /// So at a rate of one it always comes to [`TICKS_PER_SECOND`] ticks per
+    /// second of wall clock whatever the display is doing, with the catch-up
+    /// bounded by [`MAX_FRAME_TIME`]. A rate of two banks time twice as fast
+    /// and so gives twice as many ticks; a rate of zero banks nothing, which
+    /// is a pause. The clock is read either way, so unpausing does not spend
+    /// the time spent paused as a burst of catch-up.
+    pub fn ticks_due(&mut self, rate: f64) -> u32 {
         let now = Instant::now();
         let frame_time = (now - self.last_update).as_secs_f64().min(MAX_FRAME_TIME);
         self.last_update = now;
         self.tick_accumulator += frame_time * rate;
 
+        let mut due = 0;
         while self.tick_accumulator >= TICK_DT {
-            self.sim.step();
             self.tick_accumulator -= TICK_DT;
+            due += 1;
         }
+        due
     }
 
     /// Draw the world, bloom it, and layer the control panel over the top.

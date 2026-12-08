@@ -1419,6 +1419,335 @@ pub fn fill(
     }
 }
 
+/// How many words a set of materials takes: a bit for every id a cell could
+/// hold. See [`listed`].
+pub const SET_WORDS: usize = MAX_MATERIALS / 32;
+
+/// Whether `material` is in `set`, which is [`SET_WORDS`] words with one bit
+/// per material id, the lowest bit of the first word being id zero.
+#[cube]
+fn listed(set: &[u32], material: u32) -> bool {
+    ((set[(material >> 5) as usize] >> (material & 31)) & 1) != 0
+}
+
+/// [`fill`], but only over the materials in `over`: a cell holding anything
+/// else is left as it is. That is how a wave floods the open air and tears
+/// out the trees in its way while the ground under it stands.
+///
+/// The rectangle can also be cut along a slanting line, which is how the
+/// same wave gets a sloping face instead of a flight of steps. The line
+/// crosses the rectangle's left edge at row `cut0` and its right edge at row
+/// `cut1`, and `side` says which part is filled: 1 for the cells on the line
+/// and below it, -1 for those on it and above, and 0 for all of them, with
+/// no cut at all. The two rows need not be inside the rectangle, but the
+/// host keeps them within a few world heights of it so the sums here stay
+/// well inside an `i32`.
+///
+/// `over` is a set of materials as [`listed`] reads one. Everything else is
+/// as for [`fill`].
+#[cube(launch_unchecked)]
+pub fn fill_over(
+    cells: &mut [u32],
+    over: &[u32],
+    width: u32,
+    seed: u32,
+    kelvin: u32,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    material: u32,
+    cut0: i32,
+    cut1: i32,
+    side: i32,
+) {
+    let x = x0 + ABSOLUTE_POS_X;
+    let y = y0 + ABSOLUTE_POS_Y;
+    // How far below the line this cell is, times the rectangle's width, so
+    // that it is all whole numbers. Above the line it is negative. A
+    // rectangle one cell wide has a line that is just the row `cut0`.
+    let span = i32::max((x1 - x0) as i32, 1);
+    let under = (y as i32 - cut0) * span - (cut1 - cut0) * ABSOLUTE_POS_X as i32;
+    if x <= x1 && y <= y1 && under * side >= 0 {
+        let place = y * width + x;
+        let index = place as usize;
+        if listed(over, cells[index] & 255) {
+            let grain = mix(seed + place * 2654435761u32) & 511;
+            cells[index] = material | (grain << 8) | (kelvin << TEMP_SHIFT);
+        }
+    }
+}
+
+/// Find where the ground starts in every column: the lie of the land.
+///
+/// Each thread takes one column and climbs it from the floor for as long as
+/// there is something there: rock and soil, and a dune of sand or a sea
+/// lying on them too. Only air and the gases are nothing, told apart by
+/// their density as they are for [`gives_way`]. `tops` gets the row of the
+/// highest cell of that stack, or `height` for a column with nothing on the
+/// floor. A material in `through` does not count either, so a survey can
+/// look past the trees standing on a hill to the hill, or past the sea to
+/// its bed.
+///
+/// The count stops at the first cell that is not ground, so a cave makes
+/// the ground as low as the cave's floor, and a grain falling through the
+/// air above is not taken for a hilltop. `width` and `height` are the
+/// world's, and the launch is one row of threads, a column each.
+#[cube(launch_unchecked)]
+pub fn ground(
+    cells: &[u32],
+    props: &[u32],
+    through: &[u32],
+    tops: &mut [u32],
+    width: u32,
+    height: u32,
+) {
+    let x = ABSOLUTE_POS_X;
+    if x >= width || ABSOLUTE_POS_Y != 0 {
+        terminate!();
+    }
+    let mut top = height;
+    let mut solid = true;
+    while top > 0 && solid {
+        let material = cells[((top - 1) * width + x) as usize] & 255;
+        let density = props[material as usize * PROPS_STRIDE];
+        solid = density >= props[0] + 16 && !listed(through, material);
+        if solid {
+            top -= 1;
+        }
+    }
+    tops[x as usize] = top;
+}
+
+/// Whether a projectile made of `own` can fly through a cell of `material`:
+/// only if that is air, a gas, or more of the projectile itself. Anything
+/// with weight to it, a grain of sand in mid air included, is something to
+/// hit. The air's density is the first word of the table, and a gas is
+/// whatever is lighter than that or less than sixteen heavier, as it is for
+/// [`sinks`].
+#[cube]
+fn gives_way(props: &[u32], material: u32, own: u32) -> bool {
+    material == own || props[material as usize * PROPS_STRIDE] < props[0] + 16
+}
+
+/// Fly a projectile for one tick: the first half of a shot. [`burst`] is the
+/// second.
+///
+/// A projectile is a blob of one material, `radius` cells about its centre,
+/// and it is the blob that says the projectile is still flying: if the cell
+/// at `x0`, `y0` does not hold that material there is nothing to move, and
+/// nothing happens. So the host never has to be told that a shot has landed.
+/// It goes on asking for the next leg of the flight, and once the blob is
+/// gone the asking does nothing.
+///
+/// Otherwise the centre is walked along the line to `x1`, `y1` a cell at a
+/// time, and the first cell in the way that does not give way stops it, as
+/// does the edge of the world (see [`gives_way`]). Where
+/// it gets to without being stopped, the blob is put down again; where it is
+/// stopped, the place is written to `impact` for [`burst`] to go off at.
+/// Either way the old blob comes up, and about half of it, and of the line
+/// flown, is left as `trail`.
+///
+/// `head`, `trail` and `air` are cell words without a grain: a material in
+/// the low byte and its temperature above. `impact` is three words: where
+/// it hit, and whether it did. This is launched as a single thread, since it
+/// reads what it has itself just written. `width` and `height` are the
+/// world's.
+#[cube(launch_unchecked)]
+pub fn fly(
+    cells: &mut [u32],
+    props: &[u32],
+    impact: &mut [u32],
+    width: u32,
+    height: u32,
+    seed: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: i32,
+    head: u32,
+    trail: u32,
+    air: u32,
+) {
+    if ABSOLUTE_POS_X != 0 || ABSOLUTE_POS_Y != 0 {
+        terminate!();
+    }
+    impact[2] = 0u32;
+    let own = head & 255;
+
+    let mut flying = false;
+    if x0 >= 0 && y0 >= 0 && x0 < width as i32 && y0 < height as i32 {
+        flying = (cells[(y0 as u32 * width + x0 as u32) as usize] & 255) == own;
+    }
+    if flying {
+        // The old blob comes up first, so that what is put down afterwards,
+        // the trail along the line and the blob at the end of it, is not
+        // rubbed out again where the two overlap.
+        for oy in 0..(radius * 2 + 1) {
+            for ox in 0..(radius * 2 + 1) {
+                let dx = ox - radius;
+                let dy = oy - radius;
+                let x = x0 + dx;
+                let y = y0 + dy;
+                let inside = x >= 0 && y >= 0 && x < width as i32 && y < height as i32;
+                if inside && dx * dx + dy * dy <= radius * radius {
+                    let place = y as u32 * width + x as u32;
+                    if (cells[place as usize] & 255) == own {
+                        let roll = mix(seed + place * 2654435761u32);
+                        let mut left = air;
+                        if (roll & 1024) != 0 {
+                            left = trail | ((roll & 511) << 8);
+                        }
+                        cells[place as usize] = left;
+                    }
+                }
+            }
+        }
+
+        // The walk. The line is stepped along its longer side, so each step
+        // moves at most one cell each way, and a step that moves both ways
+        // has to find the corner it cuts clear as well, or a projectile
+        // would slip through a wall one cell thick that runs across its
+        // path.
+        let across = x1 - x0;
+        let down = y1 - y0;
+        let steps = i32::max(across.abs(), down.abs());
+        let mut cx = x0;
+        let mut cy = y0;
+        let mut hit = false;
+        let mut step = 1;
+        while step <= steps && !hit {
+            let part = step as f32 / steps as f32;
+            let nx = (x0 as f32 + across as f32 * part + 0.5).floor() as i32;
+            let ny = (y0 as f32 + down as f32 * part + 0.5).floor() as i32;
+            let mut open = false;
+            if nx >= 0 && ny >= 0 && nx < width as i32 && ny < height as i32 {
+                let ahead = cells[(ny as u32 * width + nx as u32) as usize] & 255;
+                open = gives_way(props, ahead, own);
+                if nx != cx && ny != cy {
+                    let corner = cells[(cy as u32 * width + nx as u32) as usize] & 255;
+                    open = open && gives_way(props, corner, own);
+                }
+            }
+            if open {
+                // An ember where it has just been, now and then.
+                let place = cy as u32 * width + cx as u32;
+                let roll = mix(seed + place * 2246822519u32 + step as u32);
+                if (roll & 1024) != 0 && (cells[place as usize] & 255) == (air & 255) {
+                    cells[place as usize] = trail | ((roll & 511) << 8);
+                }
+                cx = nx;
+                cy = ny;
+            } else {
+                hit = true;
+            }
+            step += 1;
+        }
+
+        if hit {
+            impact[0] = cx as u32;
+            impact[1] = cy as u32;
+            impact[2] = 1u32;
+        } else {
+            // Still flying: the blob goes down where it got to, into
+            // whatever air there is for it. The centre is always written,
+            // since that is the cell the next leg looks for.
+            for oy in 0..(radius * 2 + 1) {
+                for ox in 0..(radius * 2 + 1) {
+                    let dx = ox - radius;
+                    let dy = oy - radius;
+                    let x = cx + dx;
+                    let y = cy + dy;
+                    let inside = x >= 0 && y >= 0 && x < width as i32 && y < height as i32;
+                    if inside && dx * dx + dy * dy <= radius * radius {
+                        let place = y as u32 * width + x as u32;
+                        if gives_way(props, cells[place as usize] & 255, own) {
+                            let grain = mix(seed + place * 2654435761u32) & 511;
+                            cells[place as usize] = head | (grain << 8);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Go off where [`fly`] says a projectile hit, if it says one did: the
+/// second half of a shot.
+///
+/// The blast is a circle of `radius` cells about the place in `impact`.
+/// Inside `core_radius` everything becomes `core`, whatever it was, and
+/// outside that the air and any gas in it becomes `shell`, so a meteor
+/// leaves a molten crater in the ground and a ball of flame over it. A
+/// `core_radius` below zero is no core at all. The air is thrown outwards
+/// as well: `push` is the wind added at the centre, in cells per tick,
+/// pointing away from it and fading to nothing at the rim, which is what
+/// flings the flames apart and lifts the sand around the crater.
+///
+/// `core` and `shell` are cell words without a grain. `width` and `height`
+/// are the world's, and the launch covers the blast's bounding square, the
+/// way [`paint`]'s covers the brush's, but about a centre only the GPU
+/// knows. When nothing hit this tick, which is nearly always, every thread
+/// is done after one read.
+#[cube(launch_unchecked)]
+pub fn burst(
+    cells: &mut [u32],
+    wind: &mut [f32],
+    props: &[u32],
+    impact: &[u32],
+    width: u32,
+    height: u32,
+    seed: u32,
+    radius: i32,
+    core_radius: i32,
+    core: u32,
+    shell: u32,
+    push: f32,
+) {
+    if impact[2] == 0 {
+        terminate!();
+    }
+    let dx = ABSOLUTE_POS_X as i32 - radius;
+    let dy = ABSOLUTE_POS_Y as i32 - radius;
+    let distance = dx * dx + dy * dy;
+    let x = impact[0] as i32 + dx;
+    let y = impact[1] as i32 + dy;
+    let inside = x >= 0 && y >= 0 && x < width as i32 && y < height as i32;
+    if inside && distance <= radius * radius {
+        let place = y as u32 * width + x as u32;
+        let index = place as usize;
+        let grain = mix(seed + place * 2654435761u32) & 511;
+        if core_radius >= 0 && distance <= core_radius * core_radius {
+            cells[index] = core | (grain << 8);
+        } else {
+            let material = cells[index] & 255;
+            let thin = props[0];
+            if props[material as usize * PROPS_STRIDE] < thin + 16 {
+                cells[index] = shell | (grain << 8);
+            }
+        }
+
+        // The wind grid is half the world each way, so the cell at the even
+        // corner of each two-by-two block speaks for the block.
+        if (x & 1) == 0 && (y & 1) == 0 && distance > 0 {
+            let wind_w = (width + 1) / 2;
+            let at = ((y as u32 / 2) * wind_w + x as u32 / 2) as usize * 2;
+            let far = (distance as f32).sqrt();
+            let force = push * (1.0 - distance as f32 / (radius * radius + 1) as f32) / far;
+            let mut vx = wind[at] + force * dx as f32;
+            let mut vy = wind[at + 1] + force * dy as f32;
+            let speed = (vx * vx + vy * vy).sqrt();
+            if speed > WIND_MAX {
+                vx = vx * WIND_MAX / speed;
+                vy = vy * WIND_MAX / speed;
+            }
+            wind[at] = vx;
+            wind[at + 1] = vy;
+        }
+    }
+}
+
 /// Put one word in every cell of the grid: how a world is emptied, with the
 /// word for still air at the ambient temperature.
 #[cube(launch_unchecked)]

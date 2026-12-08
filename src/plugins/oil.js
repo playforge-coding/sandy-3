@@ -50,17 +50,21 @@ const burning = sandy.material({
     jitter: 60,
     glow: true,
     hidden: true,
-    // Held hot while it burns.
+    // Held hot while it burns, but not pinned, so the Frost tool can cool it
+    // until it goes out.
     temperature: 400,
-    hold: 255,
+    hold: 16,
 });
 
 // Burning oil gives off smoke from the top, burns away into flame where it
 // meets the air, and goes out where it no longer does. Carbon dioxide over
 // it puts it out sooner, and so does water right under it: the last thin
 // film on a pond is cooled by the water below its fire point and is left
-// unburnt. The rules are tried in this order, so the last one only fires on
-// a cell that the others have passed over.
+// unburnt. Cooled below 150°C, well under its fire point, it goes out and
+// is plain oil again, not warm oil, which would catch straight away. The
+// rules are tried in this order, so the last one only fires on a cell that
+// the others have passed over.
+sandy.rule({ actor: burning, below: 150, product: oil });
 sandy.rule({ actor: burning, trigger: "Carbon Dioxide", product: warm, look: "around", chance: 1 });
 sandy.rule({ actor: burning, trigger: "Water", product: warm, look: "below", chance: 10 });
 sandy.rule({ actor: burning, trigger: "Empty", product: "Smoke", look: "above", chance: 300 });

@@ -419,8 +419,9 @@ impl Simulation {
     }
 
     /// Set the ambient temperature, in degrees Celsius. The air drifts to it
-    /// over a few seconds; what is painted or loaded from now on starts
-    /// there.
+    /// over a few seconds, and the ground, the water and whatever else holds
+    /// to no temperature of its own over a minute or so; what is painted or
+    /// loaded from now on starts there.
     pub fn set_ambient(&mut self, celsius: f32) {
         self.ambient = kernels::kelvin(celsius);
     }
@@ -2003,10 +2004,12 @@ mod tests {
             far < AMBIENT + 1.0,
             "but the far end of the slab has not felt it: {far}"
         );
+        let pool = world.degrees(CX, FLOOR - 35);
+        assert!(pool > 1050.0, "the lava itself has hardly cooled: {pool}");
         assert_eq!(
-            world.degrees(CX, FLOOR - 35),
-            1100.0,
-            "the lava itself has not cooled"
+            world.count(LAVA),
+            21 * 11,
+            "and none of it has set against the cold rock"
         );
         // The air over the pool is warmed, but only for a few cells.
         let over = world.degrees(CX, FLOOR - 42);
@@ -2016,11 +2019,14 @@ mod tests {
     }
 
     #[test]
-    fn heat_is_kept_when_it_only_moves_between_things_that_do_not_make_it() {
-        // A hot spot in a slab of stone spreads out but does not go anywhere:
-        // the sum of the temperatures over the slab stays the same, which is
-        // what the dithered rounding has to get right on average. The slab
-        // is wide enough that nothing reaches its edges in the time.
+    fn heat_moving_through_rock_is_kept_but_for_the_slow_leak() {
+        // A hot spot in a slab of stone spreads out, and the trade between
+        // cells loses none of it: the only heat that goes is the little
+        // every cell leaks back to the world each tick, so the sum of the
+        // temperatures over the slab falls by exactly that much. This is
+        // what the dithered rounding has to get right on average, in the
+        // trade and in the leak both. The slab is wide enough that nothing
+        // reaches its edges in the time.
         let gpu = headless();
         let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         let (x0, y0, x1, y1) = (CX - 120, FLOOR - 120, CX + 120, FLOOR);
@@ -2050,10 +2056,20 @@ mod tests {
             ring > rim + 30.0,
             "and the rock at the rim has warmed: {rim} then {ring}"
         );
-        let drift = (is as f64 - was as f64).abs() / was as f64;
+        // What is over the world's own temperature shrinks by one part in
+        // 1024 a tick, and the rest stays.
+        let cells = f64::from((inner.2 - inner.0 + 1) * (inner.3 - inner.1 + 1));
+        let cold = cells * f64::from(kernels::kelvin(AMBIENT));
+        let kept = (1.0 - 1.0 / f64::from(1 << kernels::LEAK_SHIFT)).powi(60);
+        let due = cold + (was as f64 - cold) * kept;
+        assert!(
+            (was as f64 - due) / was as f64 > 0.002,
+            "the leak is enough for this to tell it from none: {was} then {due}"
+        );
+        let drift = (is as f64 - due).abs() / was as f64;
         assert!(
             drift < 0.0005,
-            "the heat in the slab should be what it was: {was} then {is}"
+            "the heat in the slab should be what it was less the leak: {was}, then {is} for {due}"
         );
     }
 
@@ -2063,11 +2079,115 @@ mod tests {
         let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
         sim.paint_disk(CX, FLOOR - 60, 6, STONE);
         sim.heat_disk(CX, FLOOR - 60, 6, 500.0);
+        // And a hot spot deep in a slab, with rock on every side of it and
+        // the air a long way off. Heat there used to have nowhere to go: it
+        // spread thinner and wider and the slab as a whole stayed as hot as
+        // it was. Now it leaks away where it lies.
+        let (x0, y0, x1, y1) = (CX + 400, FLOOR - 120, CX + 640, FLOOR);
+        sim.fill(x0, y0, x1, y1, STONE);
+        sim.heat_disk(CX + 520, FLOOR - 60, 12, 900.0);
+        let cells = f64::from((x1 - x0 + 1) * (y1 - y0 + 1));
+        let cold = cells * f64::from(kernels::kelvin(AMBIENT));
+        let was = snapshot(&sim).heat_in(x0, y0, x1, y1) as f64 - cold;
+
         run(&mut sim, 1200);
-        let left = snapshot(&sim).degrees(CX, FLOOR - 60);
+        let world = snapshot(&sim);
+        let left = world.degrees(CX, FLOOR - 60);
         assert!(
             left < AMBIENT + 15.0,
             "a small hot stone in the open air cools off: {left}"
+        );
+        let is = world.heat_in(x0, y0, x1, y1) as f64 - cold;
+        assert!(
+            is < was * 0.4,
+            "most of the heat buried in the slab has gone: {was} then {is}"
+        );
+        let spot = world.degrees(CX + 520, FLOOR - 60);
+        assert!(spot < AMBIENT + 150.0, "and the spot is cooling: {spot}");
+    }
+
+    #[test]
+    fn lava_sets_where_it_is_cooled_and_stays_molten_where_it_is_not() {
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &Registry::builtin(), Grid::DESKTOP);
+        // Two pools set into the top of a slab of stone, far enough apart
+        // that neither feels the other.
+        sim.fill(CX - 300, FLOOR - 40, CX + 300, FLOOR, STONE);
+        let (left, frosted) = (CX - 200, CX + 200);
+        for pool in [left, frosted] {
+            sim.fill(pool - 10, FLOOR - 40, pool + 10, FLOOR - 30, LAVA);
+        }
+        let poured = 21 * 11;
+        let stone = snapshot(&sim).count(STONE);
+        // Cool one the way the Frost tool does, sixty degrees a tick, for
+        // two seconds.
+        for _ in 0..120 {
+            sim.heat_disk(frosted, FLOOR - 38, 8, -60.0);
+            sim.step();
+        }
+        let world = snapshot(&sim);
+        assert_eq!(
+            near(&world, left, 20, LAVA),
+            poured,
+            "the pool left alone is all still molten"
+        );
+        let molten = near(&world, frosted, 20, LAVA);
+        assert!(
+            molten < poured * 3 / 4,
+            "the cooled pool has begun to set: {molten} of {poured} left"
+        );
+        assert_eq!(
+            world.count(STONE),
+            stone + poured - molten,
+            "and what set is stone"
+        );
+        // Lava holds to its heat, so the pool left alone goes on being a
+        // pool however long it sits in cold rock.
+        run(&mut sim, 600);
+        let world = snapshot(&sim);
+        assert_eq!(near(&world, left, 20, LAVA), poured);
+        let pool = world.degrees(left, FLOOR - 35);
+        assert!(pool > 1050.0, "and is as hot as it was: {pool}");
+    }
+
+    #[test]
+    fn cold_puts_out_a_flame_and_burning_oil() {
+        let registry = with_plugins();
+        let fire = registry.find("Fire").unwrap();
+        let oil = registry.find("Oil").unwrap();
+        let burning = registry.find("Burning Oil").unwrap();
+        let gpu = headless();
+        let mut sim = Simulation::new(gpu, &registry, Grid::DESKTOP);
+        floor(&mut sim, STONE);
+        // Two flames and two little pools of burning oil, one of each under
+        // the Frost tool and the other left to burn.
+        let (frosted, left) = (CX - 300, CX + 300);
+        for x in [frosted, left] {
+            sim.paint_disk(x, FLOOR - 200, 10, fire);
+            basin_at(&mut sim, x, 12, 3, burning);
+        }
+        for tick in 0..25 {
+            // The flame rises, so the tool follows it up.
+            sim.heat_disk(frosted, FLOOR - 200 - tick, 30, -60.0);
+            sim.heat_disk(frosted, FLOOR - 8, 30, -60.0);
+            sim.step();
+        }
+        let world = snapshot(&sim);
+        let flames = near(&world, left, 60, fire);
+        assert!(flames > 50, "the flame left alone still burns: {flames}");
+        assert_eq!(near(&world, frosted, 60, fire), 0, "the cooled one is out");
+        // A flame off the last of the oil can relight a cell of it for a
+        // moment, so nearly none stands for none.
+        let alight = near(&world, left, 60, burning);
+        let cooled = near(&world, frosted, 60, burning);
+        assert!(alight > 30, "the oil left alone still burns: {alight}");
+        assert!(
+            cooled * 10 < alight,
+            "the cooled oil is out: {cooled} against {alight}"
+        );
+        assert!(
+            near(&world, frosted, 60, oil) > 30,
+            "and is oil again, not gone"
         );
     }
 

@@ -32,11 +32,11 @@ Painted from the on-screen picker, or with the number keys:
 | **Sand** | powder, falls and piles | leans in a breeze; a gust lifts it off the ground and carries it |
 | **Stone** | solid, immovable | |
 | **Water** | liquid, runny | finds its level fast; boils to steam at 100°C, on fire or lava or under the torch, quenching the lava to black sand; spits into steam with sulfuric acid, and thins hydrochloric acid out into more of itself; soaks up hydrogen chloride and turns to hydrochloric acid; dissolves salt into salt water; freezes to ice below 0°C; takes up sulfur dioxide and turns to sulfurous acid |
-| **Lava** | liquid, very thick | heaps into a mound and oozes rather than runs; glows; a source of heat at 1100°C that warms the rock around it; quenched to black sand by water or hydrochloric acid, which skins a pool over and sinks under a flow that reaches the sea; crusts over to stone under sulfuric acid |
+| **Lava** | liquid, very thick | heaps into a mound and oozes rather than runs; glows; a source of heat at 1100°C that warms the rock around it; sets to stone where something cools it below 700°C, as the Frost tool does; quenched to black sand by water or hydrochloric acid, which skins a pool over and sinks under a flow that reaches the sea; crusts over to stone under sulfuric acid |
 | **Soil** | solid, immovable | terrain; a hillside of it holds its shape |
 | **Hydrochloric Acid** | liquid, runny | a little thicker than water and heavier, so it sinks to the bottom of a pond, thinning into it as it goes; eats through stone and soil fast, fizzing as it does; boils off on lava or fire, quenching the lava as water does, and puts fire out; leaves wood alone; gives up its gas where it touches sulfuric acid |
 | **Sulfuric Acid** | liquid, thick | oily, slow to level, and heavy enough to sink under water and hydrochloric acid; spits into steam with water; pulls hydrogen chloride gas out of hydrochloric acid and out of salt; eats stone and soil slowly; chars wood and leaves, soaking on in through the char so a pool blackens much deeper than a splash; fumes away on lava or fire only slowly, and crusts lava over to stone |
-| **Fire** | gas, rises | flickers out in about half a second; a source of heat at 800°C; boils water; heats the air above it; burns yellow next to salt |
+| **Fire** | gas, rises | flickers out in about half a second; a source of heat at 800°C; goes out if it is cooled below 250°C, as under the Frost tool; boils water; heats the air above it; burns yellow next to salt |
 | **Steam** | gas, rises | boiled off water or either acid by fire or lava, and given off by the acids as they work; heats the air above it and mists it white; thins away, or condenses on a ceiling, or under the Frost tool, and rains |
 | **Wood** | solid, immovable | a tree trunk; catches from fire or lava, slowly, or on its own above 300°C; a poor conductor of heat; sulfuric acid chars it |
 | **Leaves** | solid, immovable | a tree's canopy; catches in a moment, or on its own above 250°C; sulfuric acid chars it |
@@ -53,8 +53,8 @@ Painted from the on-screen picker, or with the number keys:
 | **Snow** | powder, falls and piles | light enough to float on water, and blown about; melts from the top of a drift down; a deep drift slowly packs into ice |
 | **Dry Ice** | powder, falls and piles | frozen carbon dioxide, held at -78°C, so it chills whatever is against it and freezes water around it; boils off into the gas, slowly in air, faster in water, and in a rush against a flame or under the torch |
 | **Carbon Dioxide** | gas, sinks slowly | heavier than air, so it settles and pools like hydrogen chloride; shows as a white mist; puts out any flame it touches |
-| **Oil** | liquid, runny | floats on water; catches from a flame or on its own at 260°C and burns across the surface with black smoke, eating down into the pool; water poured on sinks through it, and the last film on a pond is left unburnt; carbon dioxide smothers it |
-| **Sulfur** | powder, falls and piles | yellow; melts at 115°C; catches from a flame or on its own at 232°C and burns as a red pool under a blue flame, giving off sulfur dioxide |
+| **Oil** | liquid, runny | floats on water; catches from a flame or on its own at 260°C and burns across the surface with black smoke, eating down into the pool; water poured on sinks through it, and the last film on a pond is left unburnt; carbon dioxide smothers it, and the Frost tool cools it until it goes out |
+| **Sulfur** | powder, falls and piles | yellow; melts at 115°C; catches from a flame or on its own at 232°C and burns as a red pool under a blue flame, giving off sulfur dioxide; water, carbon dioxide or the Frost tool puts it out |
 | **Molten Sulfur** | liquid, runny | orange; sets back into powder as it cools under 110°C; burns as the powder does |
 | **Sulfur Dioxide** | gas, sinks slowly | what burning sulfur gives off; about twice as heavy as air, so it pools on the ground; stains the air a faint yellow; dissolves into water as sulfurous acid |
 | **Sulfurous Acid** | liquid, runny | a weak acid, what water becomes with sulfur dioxide in it; eats stone and soil slowly; gives its gas back up when it boils |
@@ -114,14 +114,28 @@ Every cell has a temperature, and it travels with the cell: a hot grain
 stays hot as it falls. Each tick a cell trades some heat with the four cells
 around it, faster between good conductors, so a pond warms through evenly
 and a wall of rock gets hot through slowly, and a wood beam hardly at all.
-What one cell gains the other loses, so heat is kept, except where a
-material makes it or sheds it. Lava and fire are pinned at their own
-temperatures, eleven hundred degrees and eight hundred, and warm whatever
-they touch for as long as they are there. The air drifts back to the
-world's own temperature a little every tick, so a flame warms the air for a
-cell or two around it and no further, and heat does not pile up in the sky.
-Everything else, sand, stone, water, keeps whatever heat it is given until
-its neighbours take it away.
+What one cell gains the other loses, so the trade itself keeps heat, and it
+is made and shed elsewhere. Lava and fire hold to their own temperatures,
+eleven hundred degrees and eight hundred, and warm whatever they touch for
+as long as they are there. The air drifts back to the world's own
+temperature a little every tick, so a flame warms the air for a cell or two
+around it and no further, and heat does not pile up in the sky. Everything
+else, sand, stone, water, takes whatever heat it is given and then loses it
+again slowly, wherever it lies: half of it in about twelve seconds. So a
+rock under the torch glows for a while and is cold again inside a minute,
+however deep in the ground it is, and the rock round a lava pool is hot for
+twenty cells or so and no further however long the pool sits there. Cold
+goes the same way.
+
+Lava and fire hold firmly but are not pinned, so something cold enough takes
+heat out of them faster than they put it back. A lava pool left alone stays
+molten for good, even in a world a hundred below. Under the Frost tool it
+drops below 700 degrees and sets to stone where it lies, crusting over from
+wherever the cold is; the stone is hot at first and cools like any other.
+The thin edge of a splash on cold rock sets the same way. A
+flame cooled below 250 goes out, and so do burning oil and burning sulfur
+once they are cooled under where they catch, which is how Frost puts a fire
+out.
 
 Materials act on it. Water boils at a hundred degrees however it got there,
 so a pond over a lava pool boils from the bottom and a kettle of it heats
@@ -140,7 +154,12 @@ tick later, and reaches where a touch cannot.
 
 Each world has a climate: the forest is at twenty degrees, the plains a
 little warmer, the ocean cool, the caverns cooler, and the desert hot enough
-that Glauber's salt will not keep there. The panel's View section has a
+that Glauber's salt will not keep there. The Temperature slider under the
+World buttons shows it and changes it, from a hundred below to two hundred
+above: the air follows in a few seconds and the ground and the water in a
+minute or so, so a pond freezes over at ten below and boils dry at a
+hundred and fifty. Building a world puts the slider back at that world's
+own climate. The panel's View section has a
 Show heat box, also on the **H** key, which colours the whole world by
 temperature instead, from a night blue through the blue of room temperature,
 green for hot water, yellow for kindling and red for flame, out to white at
@@ -184,7 +203,7 @@ brush, the plain one included, and every other tool is a plugin (see
 | **Wind** | sweep the cursor to blow a gust that way |
 | **Fan** | blow a steady updraft where the cursor is held |
 | **Torch** | heat whatever the cursor is held over, air included, sixty degrees a frame |
-| **Frost** | the same, the other way: cool it sixty degrees a frame |
+| **Frost** | the same, the other way: cool it sixty degrees a frame, which freezes water, sets lava to stone and puts a fire out |
 
 Painting **Eraser** is painting air, with whichever brush is picked.
 
@@ -206,7 +225,8 @@ rolled at startup, so it is a different one each time. The panel's World
 section picks which kind, the seed box says which one of that kind, and
 Generate builds it; Random rolls a new seed and builds that. The same seed
 always gives the same world, so one worth keeping can be typed back in.
-Picking another kind builds it there and then.
+Picking another kind builds it there and then. The Temperature slider below
+the buttons sets how warm the world is (see [Temperature](#temperature)).
 
 | World | What it is |
 |-------|------------|
@@ -465,10 +485,15 @@ retune a built-in material or brush. Each load runs as a module of its own,
 so a `const` at the top of a file is no trouble on reload.
 
 A material's `temperature` is what a cell of it is painted at and what it
-pulls back towards, by `hold` out of 255 every tick: 0 is not at all, so
-the cell keeps whatever heat its neighbours give it, and 255 is pinned
-there, which is what makes lava and fire sources of heat. A material with
-no `temperature` is painted at the air's. `conduct` is how readily heat
+pulls back towards, by `hold` out of 255 every tick. At 0 it does not pull
+at all: the cell takes whatever heat its neighbours give it and loses it
+again slowly, drifting back to the world's temperature, not its own, so
+molten glass painted at 900 cools and sets. At 255 it is pinned there, a
+source of heat that nothing can cool. In between it is a source that can be
+overcome: lava holds at 24 and fire at 12, enough to stay hot against cold
+rock and cold air but not against the Frost tool, and a rule with `below`
+says what becomes of it then. A material with no `temperature` is painted
+at the air's. `conduct` is how readily heat
 passes between a cell of it and its neighbours; the trade between two cells
 goes at the lower of their two values, so a poor conductor insulates
 whatever it touches. Rock conducts at 48, water and the acids at 160, and
@@ -813,8 +838,10 @@ share of the difference between them, the share being the lower of their
 two conductivities, and a quarter of that per neighbour. Both cells of a
 pair work that out from the same snapshot, so the trade balances and heat
 is conserved. The cell then pulls towards its material's own temperature
-by its hold. The sums are in whole degrees, with the rounding dithered by
-the kernel's hash so that a difference of one degree still closes.
+by its hold, or, if it has no hold, a 1024th of the way back to the world's
+temperature, which is the leak that lets buried rock cool. The sums are in
+whole degrees, with the rounding dithered by the kernel's hash so that a
+difference of one degree still closes.
 
 Then the rules. Every reaction is written from one
 cell's point of view: a water cell that can see lava next to it becomes stone.

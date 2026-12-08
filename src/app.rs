@@ -654,6 +654,9 @@ impl App {
         // Run egui for this frame. The window handle is cloned so it does not
         // hold a borrow of `self.state` while that is mutated below.
         let window = self.state.as_ref().unwrap().window_arc();
+        // The temperature slider shows whatever the world is at now, which
+        // a new landscape or a script may have changed since the last frame.
+        self.input.controls.ambient = self.state.as_ref().unwrap().sim.ambient().round() as i32;
         let raw_input = self.egui_state.as_mut().unwrap().take_egui_input(&window);
         let ctx = self.egui_ctx.clone();
         let mut actions = ui::Actions::default();
@@ -682,6 +685,11 @@ impl App {
         let paint_jobs = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
 
         self.panel = actions.panel;
+        // Before a world is built, since building one sets its own climate
+        // and that should be what is left standing.
+        if let (Some(celsius), Some(state)) = (actions.ambient, &mut self.state) {
+            state.sim.set_ambient(celsius as f32);
+        }
         if actions.randomize {
             self.randomize();
         } else if actions.generate {

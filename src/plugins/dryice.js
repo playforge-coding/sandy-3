@@ -6,7 +6,7 @@
 // of lava, a lump that chills whatever is against it. Water poured over it
 // freezes, and a pellet dropped in a pond grows a shell of ice.
 //
-// It is not pinned quite as hard as lava, so enough heat does push it past
+// It is held there hard but not pinned, so enough heat does push it past
 // its point: under the torch, or against a flame or lava, it boils off in a
 // rush. In the open air it goes slowly, from the surface in, and in water a
 // good deal faster, which is the fog machine trick.

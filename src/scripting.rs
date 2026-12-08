@@ -289,6 +289,10 @@ fn with_host<R>(
     // until it is put back, and `advance` itself does not touch the host
     // while the script runs.
     let host = unsafe { &mut *pointer.as_ptr() };
+    // Whatever the script has registered goes up before the call is
+    // answered, so a material it has just made is painted at its own
+    // temperature and in its own colour, without waiting for a tick.
+    host.sync();
     let result = f(host);
     slot.host.set(Some(pointer));
     result
@@ -652,10 +656,12 @@ impl Host<'_> {
         Ok(report.to_string())
     }
 
-    /// Put whatever the script has registered since the last tick or frame
-    /// on the GPU. A script can call `sandy.material` and `sandy.rule` at
-    /// any point, so this is asked before the world runs or is drawn rather
-    /// than only after a plugin file loads.
+    /// Put whatever the script has registered since this was last asked on
+    /// the GPU. A script can call `sandy.material` and `sandy.rule` at any
+    /// point, so this is asked before every `sim` call is answered, and
+    /// again before the world runs or is drawn, rather than only after a
+    /// plugin file loads. A brush that paints a material without its tables
+    /// would give it the air's temperature and not its own.
     fn sync(&mut self) {
         if self.plugins.take_stale() {
             self.sim.set_tables(&self.plugins.registry());
@@ -1340,6 +1346,13 @@ mod tests {
             assert(sim.count("Dust") === 1);
             sim.step(30);
             assert(sim.snapshot().highest("Dust") > 20, "dust should have fallen");
+            // And it is there for the very next call, not only by the next
+            // tick: a material with a temperature of its own is painted at
+            // that, where a brush that had not heard of it yet would give it
+            // the air's.
+            sandy.material({ name: "Ember", color: [2, 2, 2], density: 255, temperature: 500 });
+            sim.paint(60, 60, 0, "Ember");
+            assert(sim.temperature(60, 60) === 500, "an ember at " + sim.temperature(60, 60));
             "#
         .replace("PLUGIN", &format!("{plugin:?}")))
         .unwrap();

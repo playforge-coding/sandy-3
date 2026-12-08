@@ -25,13 +25,20 @@ const fire = sandy.material({
     glow: true,
     // Hot: pushes the air it sits in upwards, in hundredths of a cell a tick.
     draft: 30,
-    // And hot in the other sense: a flame is pinned at eight hundred degrees
-    // for as long as it burns, and passes that on readily, so whatever it
+    // And hot in the other sense: a flame burns at eight hundred degrees and
+    // keeps itself near that, and passes the heat on readily, so whatever it
     // touches heats up fast and the air around it warms for a cell or two.
+    // It is held there only loosely, so the edge of a flame is cooler than
+    // its heart, and enough cold can pull it down. A flame cell on its own
+    // in still air at twenty degrees settles at about 350.
     temperature: 800,
-    hold: 255,
+    hold: 12,
     conduct: 128,
 });
+
+// A flame cooled below 250°C goes out, which is what the Frost tool does to
+// it. This goes first, so that it wins over burning on.
+sandy.rule({ actor: fire, below: 250, product: "Empty" });
 
 // A flame with air next to it burns out, one tick in thirty, so it lasts
 // about half a second and a blob of it thins from the edges in.

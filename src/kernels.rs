@@ -104,10 +104,12 @@
 //! two, and then pulls back towards its material's own temperature by as much
 //! as that material holds to it. Both sides of a pair work the trade out the
 //! same way from the same snapshot, so what one gains the other loses and
-//! heat is conserved, except where a material holds to a temperature of its
-//! own: lava and fire make heat and the air loses it. A rule can then ask
-//! for a temperature as well as a neighbour, or instead of one, which is how
-//! water boils over lava and a crystal melts.
+//! the trade itself conserves heat. Lava and fire make heat, by holding to a
+//! temperature of their own, and everything that holds to none loses a
+//! little of what it has to the world every tick (see [`LEAK_SHIFT`]), so a
+//! rock that was heated cools off again however deep it is buried. A rule
+//! can then ask for a temperature as well as a neighbour, or instead of
+//! one, which is how water boils over lava and a crystal melts.
 
 // Clippy reads a kernel as ordinary Rust and suggests library calls for
 // things written out by hand, but a kernel can only use what CubeCL knows
@@ -153,6 +155,17 @@ pub const TEMP_MAX: u32 = (1 << TEMP_BITS) - 1;
 /// The resting temperature a props row gives a material with none of its own,
 /// which [`react`] reads as the world's ambient temperature.
 pub const AMBIENT_TEMP: u32 = TEMP_MAX;
+/// How slowly a cell that holds to no temperature drifts back to the
+/// world's: each tick it closes one part in two to the power of this of the
+/// gap between them, so a hot rock loses half its heat in about twelve
+/// seconds. Without it heat in a body of rock or water could only spread,
+/// thinner and wider, since the air at the surface was the one way out. It
+/// stands for what a flat world cannot show, the heat a real rock sheds
+/// from its faces. It is this gentle so that the sand lying on a lava pool
+/// still gets hot enough to melt.
+pub const LEAK_SHIFT: i32 = 10;
+/// The dither that goes with it, so the rounding is fair over time.
+const LEAK_MASK: u32 = (1 << LEAK_SHIFT) - 1;
 /// The trigger in a rule row that needs no neighbour, which is one more than
 /// any material id.
 pub const NO_TRIGGER: u32 = 256;
@@ -433,9 +446,11 @@ fn inflow(other: u32, props: &[u32], conduct: u32, temp: i32) -> i32 {
 /// quarter of that for each of the four. Both cells of a pair work that out
 /// from the same snapshot, so the trade balances and heat is conserved. The
 /// cell then pulls towards its material's resting temperature by its hold,
-/// out of 256; a hold of 255 pins it there, which is what makes lava a
-/// source. The arithmetic is in whole kelvin, with the rounding dithered by
-/// the hash, since a difference of one degree would otherwise never close.
+/// out of 256; a hold of 255 pins it there, and a hold of none leaves it to
+/// drift back to the ambient temperature instead, far more slowly (see
+/// [`LEAK_SHIFT`]). The arithmetic is in whole kelvin, with the rounding
+/// dithered by the hash, since a difference of one degree would otherwise
+/// never close.
 /// A rule is then tested against the temperature the cell has just arrived
 /// at, and a rule with no trigger needs no neighbour at all. What a rule
 /// makes keeps the cell's temperature, unless the material made has one of
@@ -503,6 +518,9 @@ pub fn react(
     let mut now = temp + ((flux + (dice & 1023) as i32) >> 10);
     if hold == 255 {
         now = rest;
+    } else if hold == 0 {
+        // Holding to nothing, it leaks towards the world's temperature.
+        now = now + ((ambient as i32 - now + ((dice >> 10) & LEAK_MASK) as i32) >> LEAK_SHIFT);
     } else {
         now = now + ((hold * (rest - now) + ((dice >> 10) & 255) as i32) >> 8);
     }

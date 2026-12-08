@@ -3,9 +3,9 @@
 //! egui draws as its own pass over the finished scene (see
 //! [`crate::gpu::State::render`]), so nothing here touches the world. The panel
 //! is a material picker, a brush picker, the tools, a size, the clock (pause,
-//! a single step and a speed), the world: a preset, a seed, and the buttons
-//! that build one, and capture: a screenshot and a recording, each with a
-//! format. The keyboard shortcuts in [`crate::app`] drive the very same
+//! a single step and a speed), the world: a preset, a seed, the buttons
+//! that build one and its temperature, and capture: a screenshot and a
+//! recording, each with a format. The keyboard shortcuts in [`crate::app`] drive the very same
 //! [`Controls`], which is what keeps the two in step.
 //!
 //! A material and a brush are picked together: the material is what a stroke
@@ -17,7 +17,7 @@ use std::time::Duration;
 use egui::{Color32, RichText, Stroke};
 
 use crate::capture::{AnimationFormat, ImageFormat};
-use crate::materials::{EMPTY, MaterialId, Registry, SAND};
+use crate::materials::{AMBIENT, EMPTY, MaterialId, Registry, SAND};
 use crate::view::{Camera, MAX_ZOOM, MIN_ZOOM};
 
 /// The most digits the seed box takes. Nine digits always fit a `u32`, and
@@ -78,6 +78,12 @@ pub const MIN_SPEED: f64 = 0.25;
 /// the world runs no faster anyway.
 pub const MAX_SPEED: f64 = 4.0;
 
+/// The coldest and hottest the temperature slider sets the world, in degrees
+/// Celsius. Cold enough that dry ice keeps, and hot enough to boil the sea
+/// and melt sulfur, while still short of where the trees catch on their own.
+pub const MIN_AMBIENT: i32 = -100;
+pub const MAX_AMBIENT: i32 = 200;
+
 /// What a drag does. Most of the time it paints the chosen material with the
 /// chosen brush; the wind tool instead blows a gust the way the cursor is
 /// swept, without putting any cells down, and a plugin tool does whatever its
@@ -134,6 +140,12 @@ pub struct Controls {
     /// Whether the world is drawn by temperature rather than by material:
     /// cold blue through to white hot, over everything, air included.
     pub heat: bool,
+    /// The world's temperature, in degrees Celsius, as the slider shows it.
+    /// The world is the one that keeps it: [`crate::app`] copies it in here
+    /// before the panel is drawn, so the slider follows a new world's
+    /// climate or a script, and a move of the slider comes back in
+    /// [`Actions::ambient`].
+    pub ambient: i32,
 }
 
 impl Default for Controls {
@@ -152,6 +164,7 @@ impl Default for Controls {
             recording_format: AnimationFormat::default(),
             view: Camera::default(),
             heat: false,
+            ambient: AMBIENT as i32,
         }
     }
 }
@@ -208,6 +221,9 @@ pub struct Actions {
     pub screenshot: bool,
     /// Start a recording, or stop the one running.
     pub record: bool,
+    /// The temperature the slider was moved to, in degrees Celsius, if it
+    /// was moved.
+    pub ambient: Option<i32>,
     /// Where the panel was drawn, in points: its title bar when it is
     /// folded away, the whole of it when open. A press inside it is the
     /// panel's, however egui feels about the pointer at that moment.
@@ -435,6 +451,23 @@ pub fn draw(
                 actions.randomize |= ui.add_sized(cell, egui::Button::new("Random")).clicked();
                 actions.clear |= ui.add_sized(cell, egui::Button::new("Clear")).clicked();
             });
+            // The world's own temperature: what the air settles at, and
+            // everything else in time. Each landscape sets it when it is
+            // built, so this sits under the buttons that build one. Only a
+            // move of the slider is held to its range: a script may have
+            // set the world hotter or colder than it goes, and showing
+            // that should not change it.
+            if ui
+                .add(
+                    egui::Slider::new(&mut c.ambient, MIN_AMBIENT..=MAX_AMBIENT)
+                        .clamping(egui::SliderClamping::Edits)
+                        .suffix("°C")
+                        .text("Temperature"),
+                )
+                .changed()
+            {
+                actions.ambient = Some(c.ambient);
+            }
 
             // Capture: a screenshot of the next frame, or a recording until
             // the button is pressed again, each in the format beside it. The
@@ -626,6 +659,61 @@ mod tests {
         assert_eq!(c.radius, 26, "a brush too big for the world is brought in");
         c.fit_to_width(3000);
         assert_eq!(c.radius, 26, "and one that fits is left alone");
+    }
+
+    /// Draw the panel with no window behind it, a few frames running so
+    /// that it has settled on its size, and say what was clicked and where
+    /// it ended up.
+    fn draw_headless(c: &mut Controls) -> Actions {
+        let ctx = egui::Context::default();
+        let registry = Registry::builtin();
+        let names = Names {
+            brushes: vec!["Disk".to_string()],
+            tools: vec!["Torch".to_string()],
+            worlds: vec!["Forest".to_string()],
+        };
+        let mut actions = Actions::default();
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 2000.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                actions = draw(ui.ctx(), c, &registry, &names, None, "", Layout::DESKTOP);
+            });
+            // There is no renderer to hand the font atlas to.
+            output.textures_delta.clear();
+        }
+        actions
+    }
+
+    #[test]
+    fn the_temperature_slider_fits_the_panel_and_leaves_the_world_alone() {
+        let mut c = Controls::default();
+        assert_eq!(c.ambient, 20, "the panel opens on the default climate");
+        let actions = draw_headless(&mut c);
+        let panel = actions.panel.expect("the panel was drawn");
+        // Three desktop buttons and the two gaps between them, and the
+        // window's own edge around that. A row too long for the panel
+        // pushes it wider.
+        let row = COLUMNS as f32 * 88.0 + (COLUMNS - 1) as f32 * 4.0;
+        assert!(
+            panel.width() < row + 20.0,
+            "the panel is as wide as its buttons and no wider: {}",
+            panel.width()
+        );
+        assert_eq!(actions.ambient, None, "nobody moved the slider");
+
+        // A script can set the world past either end of the slider. Showing
+        // that must not pull it back into range, or the panel would undo
+        // the script on the next frame.
+        c.ambient = 900;
+        let actions = draw_headless(&mut c);
+        assert_eq!(c.ambient, 900);
+        assert_eq!(actions.ambient, None);
     }
 
     #[test]

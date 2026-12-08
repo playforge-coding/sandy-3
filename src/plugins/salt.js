@@ -68,9 +68,12 @@ const flame = sandy.material({
     draft: 30,
     hidden: true,
     temperature: 800,
-    hold: 255,
+    hold: 12,
     conduct: 128,
 });
+
+// Cooled far enough it goes out, as fire does (see fire.js).
+sandy.rule({ actor: flame, below: 250, product: "Empty" });
 
 // Water dissolves salt. Each grain takes a few cells of water to dissolve,
 // as real salt does, so the water is quicker to turn than the salt is to go.

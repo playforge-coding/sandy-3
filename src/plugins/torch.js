@@ -7,10 +7,11 @@
 // Under the torch, water boils after a couple of frames, wood catches after
 // a few more, Glauber's salt falls to powder almost at once, and a rock
 // heated for a while stays hot and warms whatever is laid against it after
-// the torch has gone. Under the frost, steam condenses and rains, and a hot
-// rock is quenched without any water. The heat or the cold left in a solid
-// drains away into the air over a few seconds, and the air itself drifts
-// back to the world's own temperature.
+// the torch has gone. Under the frost, steam condenses and rains, a hot
+// rock is quenched without any water, lava sets to stone, and a flame or a
+// pool of burning oil goes out. The heat or the cold left in a solid drains
+// away over the next half minute or so, however deep it went, and the air
+// itself drifts back to the world's own temperature sooner than that.
 //
 // The circle is the size set in the panel, like the brush, and never
 // smaller than a few cells, since the push fades towards the rim and a

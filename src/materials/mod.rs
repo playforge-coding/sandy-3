@@ -119,11 +119,15 @@ pub struct MaterialInfo {
     /// are hot; nearly everything else has no temperature of its own and
     /// takes whatever heat it is given.
     pub temperature: Option<i16>,
-    /// How hard a cell pulls back to its `temperature` every tick, 0–255.
-    /// Zero is not at all: the cell keeps whatever heat it has, and only
-    /// its neighbours change it. 255 is pinned there, which is what makes
-    /// lava and fire sources of heat rather than things that cool. The air
-    /// has a little, so the world drifts back to its ambient temperature.
+    /// How hard a cell pulls back to its `temperature` every tick, from 0
+    /// to 255. Zero is not at all: the cell takes whatever heat its
+    /// neighbours give it, and loses it again only slowly, drifting back to
+    /// the world's temperature and not its own (see
+    /// [`crate::kernels::LEAK_SHIFT`]). 255 is pinned there, a source of
+    /// heat that nothing can cool. Lava and fire hold firmly without being
+    /// pinned, so they warm what is round them for as long as they are left
+    /// alone, and something cold enough still cools them. The air has a
+    /// little, so the world drifts back to its ambient temperature.
     pub hold: u8,
     /// How readily heat passes between a cell of this and its neighbours,
     /// 0–255. The exchange between two cells goes at the lower of their two

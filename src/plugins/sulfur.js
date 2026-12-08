@@ -65,9 +65,10 @@ const burning = sandy.material({
     glow: true,
     hidden: true,
     // Held hot while it burns, well past where sulfur catches, so it keeps
-    // lighting the sulfur beside it.
+    // lighting the sulfur beside it. Not pinned, so the Frost tool can cool
+    // it until it goes out.
     temperature: 450,
-    hold: 255,
+    hold: 24,
     conduct: 64,
 });
 
@@ -85,9 +86,9 @@ const flame = sandy.material({
     glow: true,
     draft: 20,
     hidden: true,
-    // Cooler than a wood fire.
+    // Cooler than a wood fire, and held there loosely, the way fire is.
     temperature: 600,
-    hold: 255,
+    hold: 12,
     conduct: 128,
 });
 
@@ -131,6 +132,14 @@ for (const wet of wets) {
     sandy.rule({ actor: burning, trigger: wet, product: molten, look: "around", chance: 1 });
     sandy.rule({ actor: flame, trigger: wet, product: "Empty", look: "around", chance: 1 });
 }
+
+// Cold puts both out as well, which is what the Frost tool does. Burning
+// sulfur cooled below 200°C, under the 232°C it catches at, stops burning
+// and is left molten, to set as it cools further, and the flame goes out
+// and leaves its gas. The flame's mark is lower since it burns cooler than
+// fire and its edge in still air is already under 300°C.
+sandy.rule({ actor: burning, below: 200, product: molten });
+sandy.rule({ actor: flame, below: 150, product: dioxide });
 
 // Burning sulfur burns away into flame where it meets the air, and goes out
 // where it no longer does.
